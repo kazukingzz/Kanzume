@@ -263,6 +263,8 @@ test("tsconfig.json の extends でリポジトリの外を読ませず、作業
   );
   // 誰でも書ける一時ディレクトリに壊れた package.json があっても、ビルドはそこを作業ディレクトリの親にしない
   const shared = tmpDir(t);
+  // root で動かすと Worker の子は別の uid で、この下に作られるソケットのディレクトリまで辿れないといけないので、誰でも通れるようにする
+  fs.chmodSync(shared, 0o755);
   fs.writeFileSync(path.join(shared, "package.json"), "{ broken");
   const before = process.env.TMPDIR;
   process.env.TMPDIR = shared;
@@ -277,7 +279,9 @@ test("tsconfig.json の extends でリポジトリの外を読ませず、作業
       byAdmin: true,
     });
   } finally {
-    process.env.TMPDIR = before;
+    // undefined を代入すると "undefined" という文字列になるので、元からなければ消す
+    if (before === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = before;
   }
   assert.equal(result.ok, true, result.ok ? "" : result.error);
   const full = app.history.get(app.history.list("ts")[0].id)!;
