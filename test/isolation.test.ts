@@ -4,6 +4,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
+import { applyEgressFirewall, removeEgressFirewall } from "../src/runtime/firewall.ts";
 import { isRoot, type ChildWorker } from "../src/runtime/process.ts";
 import { Runtime } from "../src/runtime/runtime.ts";
 import { Store, type Release } from "../src/store.ts";
@@ -57,6 +58,20 @@ module.exports = {
 };`;
 
 const BINDINGS = { kvNamespaces: [{ binding: "KV" }], r2Buckets: [{ binding: "BUCKET", bucketName: "bk" }] };
+
+// vm から抜け出して、egress.ts を通らない生のソケット（node:http）で ?url= に接続する
+const RAW_SOCKET = `${ESCAPE}
+module.exports = {
+  async fetch(request) {
+    const http = host.getBuiltinModule("node:http");
+    const url = new URL(request.url).searchParams.get("url");
+    const out = await new Promise((resolve) => {
+      const req = http.get(url, (res) => { res.resume(); res.on("end", () => resolve({ status: res.statusCode })); });
+      req.on("error", (e) => resolve({ error: e.code || String(e) }));
+    });
+    return Response.json(out);
+  },
+};`;
 
 async function site(dataDir: string, name: string, source = PROBE): Promise<Release> {
   const store = new Store(path.join(dataDir, "sites", name));
@@ -489,6 +504,30 @@ test("子の Worker の fetch / WebSocket は、許可していないループ�
   );
   assert.deepEqual(await call("/ws", `ws://127.0.0.1:${port}/`), { result: "closed" });
   assert.equal(connections, 0, "許可していないサーバーには 1 度も接続していない");
+});
+
+test("vm から抜け出して生のソケットを開いても、iptables がループバックへの接続を拒む（Linux の root のみ）", async (t) => {
+  if (process.platform !== "linux" || !isRoot()) return t.skip("Linux の root でだけ入れる");
+  const firewall = await applyEgressFirewall();
+  if (!firewall.active) return t.skip(`iptables を入れられません（${firewall.reason}）`);
+  t.after(() => removeEgressFirewall());
+  let connections = 0;
+  const target = http.createServer((_, res) => res.end("upstream"));
+  target.on("connection", () => connections++);
+  await new Promise<void>((resolve) => target.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    target.closeAllConnections();
+    target.close();
+  });
+  const url = `http://127.0.0.1:${(target.address() as AddressInfo).port}/`;
+  const { dataDir, runtime } = setup(t);
+  const r = await site(dataDir, "a", RAW_SOCKET);
+  const out = await probe(runtime, r, `http://x/?url=${encodeURIComponent(url)}`);
+  assert.equal(out.status, undefined);
+  assert.match(String(out.error), /^(ECONNREFUSED|EPERM|EACCES|ENETUNREACH|EHOSTUNREACH)$/);
+  assert.equal(connections, 0, "子のユーザーからは 1 度も届いていない");
+  // 本体（root）からは届く
+  assert.equal(await (await fetch(url)).text(), "upstream");
 });
 
 test("子が生きたままの 101 を返しても、そのリクエストは失敗で終わり、待ち状態が残らない", async (t) => {

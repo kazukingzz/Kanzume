@@ -71,7 +71,15 @@ test("まとめた版（dist/）で、管理画面・静的サイト・Worker �
   const base = `http://127.0.0.1:${port}`;
   let output = "";
   let server: ChildProcess | null = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", path.join(app, "dist", "server.mjs")], {
-    env: { PATH: process.env.PATH, KANZUME_DATA_DIR: dataDir, PORT: String(port), KANZUME_SETUP_TOKEN: "setup", NODE_ENV: "production" },
+    // KANZUME_EGRESS_FIREWALL: root で動くテストが、ほかのテストの Worker（ループバックのテスト用サーバーに届くもの）の邪魔をしないように
+    env: {
+      PATH: process.env.PATH,
+      KANZUME_DATA_DIR: dataDir,
+      PORT: String(port),
+      KANZUME_SETUP_TOKEN: "setup",
+      NODE_ENV: "production",
+      KANZUME_EGRESS_FIREWALL: "off",
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   server.stdout?.on("data", (d) => (output += d));

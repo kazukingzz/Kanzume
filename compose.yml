@@ -7,6 +7,10 @@ services:
       - "${KANZUME_PORT:-8080}:8080"
     volumes:
       - kanzume-data:/data
+    # Worker の子プロセスからループバック・プライベートネットワークへの接続を iptables で拒否するため（src/runtime/firewall.ts）。
+    # 外すと起動ログに警告が出て、ネットワークの制限は Worker の vm の中だけになる
+    cap_add:
+      - NET_ADMIN
     # .env の値はすべてコンテナに渡す（KANZUME_MAX_UPLOAD_MB などほかの設定も、.env に書けば効く）
     env_file:
       - path: .env

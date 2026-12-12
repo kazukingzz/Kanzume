@@ -19,7 +19,8 @@ import { createGitHandler, installHooks } from "./git/server.ts";
 import { closeAllSiteDbs } from "./bindings/db.ts";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { isRoot, prepareSiteDir, siteUid } from "./runtime/process.ts";
+import { FIRST_UID, isRoot, LAST_UID, prepareSiteDir, siteUid } from "./runtime/process.ts";
+import { applyEgressFirewall, removeEgressFirewall } from "./runtime/firewall.ts";
 import { Backup, restoreOnBoot } from "./backup/backup.ts";
 import { BackupUrlError } from "./backup/url.ts";
 import { BUILD_DIR, PRIVATE_DIRS, PRIVATE_FILES, sitesDir } from "./layout.ts";
@@ -38,7 +39,8 @@ async function protectDataDir(dataDir: string, sites: Sites): Promise<void> {
   if (!isRoot()) {
     console.warn(
       "[kanzume] root で動いていないので、Worker の子プロセスを別のユーザーに分けられません。Node の権限モデルだけで制限しますが、" +
-        "Worker が node:vm から抜け出すと、同じユーザーで動く本体やほかのサイトのデータに届きます（本番は Docker イメージのように root で動かしてください）",
+        "Worker が node:vm から抜け出すと、同じユーザーで動く本体やほかのサイトのデータ、ループバックやプライベートネットワークに届きます" +
+        "（本番は Docker イメージのように root で動かしてください）",
     );
     return;
   }
@@ -198,6 +200,18 @@ if (import.meta.main) {
     process.exit(1);
   }
   const { server, state } = await createServer(config, { backup });
+  const firewall = config.isolation === "process" && config.egressFirewall ? await applyEgressFirewall() : null;
+  if (firewall?.active) {
+    console.log(
+      `[kanzume] Worker の子プロセス（uid ${FIRST_UID}〜${LAST_UID}）からループバック・プライベートネットワークへの接続を ${firewall.tools.join(" / ")} で拒否します`,
+    );
+  } else if (firewall && isRoot()) {
+    console.warn(
+      `[kanzume] Worker の子プロセスの出口をファイアウォールで制限できませんでした（${firewall.reason}）。` +
+        "vm から抜け出した Worker はループバックやプライベートネットワーク（クラウドのメタデータなど）に届きます。" +
+        "Docker なら NET_ADMIN ケーパビリティを付けてください（compose.yml の cap_add、docker run は --cap-add NET_ADMIN）",
+    );
+  }
   server.listen(config.port, () => {
     console.log(`[kanzume] listening on :${config.port} (data: ${config.dataDir})`);
     console.log(`[kanzume] 管理画面: ${config.publicUrl ?? `http://localhost:${config.port}`}${ADMIN_PATH}`);
@@ -210,6 +224,7 @@ if (import.meta.main) {
       if (backup) await Promise.race([backup.backupNow("停止").catch(() => {}), new Promise((r) => setTimeout(r, 6000))]);
       server.close(async () => {
         await state.flush().catch(() => {});
+        if (firewall?.active) await removeEgressFirewall().catch(() => {});
         process.exit(0);
       });
     });

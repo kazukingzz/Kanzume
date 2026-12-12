@@ -12,7 +12,7 @@ import { BackupStoreError, LocalStore, S3Store, type BackupStore } from "./store
 import type { BackupConfig } from "./url.ts";
 import { ADMIN_FILE, LOGS_DIR, META_DB, NOT_BACKED_UP, REPOS_DIR, SITE_DATA_DIR, SITES_DIR, UIDS_FILE } from "../layout.ts";
 import { isInside } from "../paths.ts";
-import { FIRST_UID } from "../runtime/process.ts";
+import { FIRST_UID, LAST_UID } from "../runtime/process.ts";
 
 const gzip = promisify(gzipCb);
 const gunzip = promisify(gunzipCb);
@@ -166,7 +166,7 @@ function checkUids(name: string, data: Buffer): void {
     map = null;
   }
   const uids = map && typeof map === "object" && !Array.isArray(map) ? Object.values(map) : null;
-  const ok = uids?.every((uid) => Number.isInteger(uid) && (uid as number) >= FIRST_UID && (uid as number) < 2 ** 31) && new Set(uids).size === uids.length;
+  const ok = uids?.every((uid) => Number.isInteger(uid) && (uid as number) >= FIRST_UID && (uid as number) <= LAST_UID) && new Set(uids).size === uids.length;
   if (!ok) throw new UnsafeManifestError(`世代 ${name} の ${SITES_DIR}/${UIDS_FILE} が正しくないので復元しません`);
 }
 

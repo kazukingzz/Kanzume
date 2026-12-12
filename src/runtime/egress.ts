@@ -5,7 +5,7 @@
  * リダイレクト先も同じ接続の仕組みを通るので、同じように確かめられる。
  *
  * これは vm の中の Worker に対する制限で、vm から抜け出したコードは子プロセスから直接ソケットを開ける
- * （Node の権限モデルはネットワークを制限しない）。本当の境界にはネットワーク名前空間やファイアウォールが要る
+ * （Node の権限モデルはネットワークを制限しない）。そちらは firewall.ts が、同じ宛先を OS のファイアウォールで拒否する
  */
 import dns from "node:dns";
 import net from "node:net";
@@ -31,8 +31,8 @@ export interface Egress {
 const CONNECT_TIMEOUT_MS = 10_000;
 const DENIED = "KANZUME_EGRESS_DENIED";
 
-const blocked = new net.BlockList();
-for (const [address, prefix] of [
+/** 接続させない IPv4 のサブネット（firewall.ts の iptables の規則にも使う） */
+export const BLOCKED_IPV4: readonly (readonly [string, number])[] = [
   ["0.0.0.0", 8],
   ["10.0.0.0", 8],
   ["100.64.0.0", 10],
@@ -48,11 +48,12 @@ for (const [address, prefix] of [
   ["203.0.113.0", 24],
   ["224.0.0.0", 4],
   ["240.0.0.0", 4],
-] as const) {
-  blocked.addSubnet(address, prefix, "ipv4");
-}
-for (const [address, prefix] of [
-  // ::/96 は未指定（::）・ループバック（::1）・IPv4 互換アドレス。::ffff:0:0/96（IPv4 射影）は中の IPv4 で確かめる
+];
+/**
+ * 接続させない IPv6 のサブネット。
+ * ::/96 は未指定（::）・ループバック（::1）・IPv4 互換アドレス。::ffff:0:0/96（IPv4 射影）・NAT64・6to4 は中の IPv4 で確かめる
+ */
+export const BLOCKED_IPV6: readonly (readonly [string, number])[] = [
   ["::", 96],
   ["64:ff9b:1::", 48],
   ["100::", 64],
@@ -62,9 +63,11 @@ for (const [address, prefix] of [
   ["fe80::", 10],
   ["fec0::", 10],
   ["ff00::", 8],
-] as const) {
-  blocked.addSubnet(address, prefix, "ipv6");
-}
+];
+
+const blocked = new net.BlockList();
+for (const [address, prefix] of BLOCKED_IPV4) blocked.addSubnet(address, prefix, "ipv4");
+for (const [address, prefix] of BLOCKED_IPV6) blocked.addSubnet(address, prefix, "ipv6");
 
 /** IPv6 アドレスに埋め込まれた IPv4 アドレス（IPv4 射影 ::ffff:0:0/96・NAT64 64:ff9b::/96・6to4 2002::/16） */
 function embeddedIpv4(address: string): string | null {

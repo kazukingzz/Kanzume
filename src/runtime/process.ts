@@ -54,8 +54,9 @@ function childEntry(): Promise<string> {
   return childBundle;
 }
 const START_TIMEOUT_MS = 30_000;
-/** サイトに配る uid の最初（復元するときの _uids.json の確かめにも使う） */
+/** サイトに配る uid の最初と最後（復元するときの _uids.json の確かめと、firewall.ts の出口の規則にも使う） */
 export const FIRST_UID = 20000;
+export const LAST_UID = FIRST_UID + 9999;
 /** 子に転送しないリクエストヘッダー。content-length は本文の送り方を Node に任せるため（GET の本文は送らないので食い違う） */
 const REQUEST_SKIP = new Set(["connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection", "te", "trailer", "content-length"]);
 /** 子からの応答で引き継がないヘッダー */
@@ -94,6 +95,8 @@ export function siteUid(dataDir: string, site: string): number {
   const used = new Set(Object.values(map));
   let uid = FIRST_UID;
   while (used.has(uid)) uid++;
+  // 範囲の外の uid は firewall.ts の規則から外れる（ほかのユーザーと同じ扱いになる）ので配らない
+  if (uid > LAST_UID) throw new Error(`サイトに配れる uid（${FIRST_UID}〜${LAST_UID}）を使い切りました`);
   map[site] = uid;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(map), { mode: 0o600 });

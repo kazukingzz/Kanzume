@@ -27,6 +27,8 @@ export interface Config {
   backup: BackupConfig | null;
   /** KANZUME_TRUST_PROXY。X-Forwarded-* を信じる相手（auto は内側のアドレスからの接続だけ。http.ts の TrustProxy） */
   trustProxy: TrustProxy;
+  /** KANZUME_EGRESS_FIREWALL。Worker の子プロセスの出口を iptables でも制限するか（runtime/firewall.ts。off で入れない） */
+  egressFirewall: boolean;
 }
 
 function trustProxyOf(raw: string | undefined): TrustProxy {
@@ -35,6 +37,13 @@ function trustProxyOf(raw: string | undefined): TrustProxy {
   if (v === "true" || v === "always") return "always";
   if (v === "false" || v === "never") return "never";
   throw new EnvError(`KANZUME_TRUST_PROXY は auto・always・never のどれかにしてください（${raw}）`);
+}
+
+function egressFirewallOf(raw: string | undefined): boolean {
+  const v = (raw ?? "").trim().toLowerCase();
+  if (v === "" || v === "auto" || v === "on") return true;
+  if (v === "off" || v === "false" || v === "never") return false;
+  throw new EnvError(`KANZUME_EGRESS_FIREWALL は auto か off にしてください（${raw}）`);
 }
 
 /** 環境変数の値が使えないとき（起動を止める） */
@@ -76,5 +85,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     backup: parseBackupUrl(env.KANZUME_BACKUP_URL),
     isolation: env.KANZUME_ISOLATION === "inline" ? "inline" : "process",
     trustProxy: trustProxyOf(env.KANZUME_TRUST_PROXY),
+    egressFirewall: egressFirewallOf(env.KANZUME_EGRESS_FIREWALL),
   };
 }

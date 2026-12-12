@@ -72,7 +72,7 @@ jobs:
 
       - name: 起動して /_health と管理画面が返ることを確かめる
         run: |
-          docker run -d --name kanzume -p 8080:8080 kanzume:ci
+          docker run -d --name kanzume --cap-add NET_ADMIN -p 8080:8080 kanzume:ci
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8080/_health; then break; fi
             sleep 1
@@ -86,6 +86,9 @@ jobs:
           docker exec kanzume test ! -e /app/src
           # Worker の子プロセスを別ユーザーで起動できる前提（root で動いていること）を確かめる
           test "$(docker exec kanzume id -u)" = "0"
+          # Worker の子プロセスの出口の制限（iptables）がイメージの中で入り、ループバックを拒否していること
+          docker logs kanzume 2>&1 | grep -q "からループバック・プライベートネットワークへの接続を"
+          docker exec kanzume iptables -S KANZUME_EGRESS | grep -q -- "-d 127.0.0.0/8 -j REJECT"
 
       - name: 失敗したときはログを出す
         if: failure()
