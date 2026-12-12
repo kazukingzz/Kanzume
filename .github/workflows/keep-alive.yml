@@ -4,7 +4,9 @@ name: Keep alive
 # cron は遅れることがあるので、絶対に寝かせない保証はない（起きるまでの最初の 1 回だけ待たされる）
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    # */10 にしないのは、毎時 0 分は GitHub が混んで遅延・取りこぼしが起きやすく、
+    # 10 分おきでは 1 回落ちただけで 15 分を超えてしまうため
+    - cron: "2-59/5 * * * *"
   workflow_dispatch:
 
 permissions: {}
@@ -14,5 +16,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      # /_health は Worker を起動せず本体だけで応答するので軽い
-      - run: curl -fsS -o /dev/null --max-time 30 https://docs.tekitou.app/_health
+      # /_health は Worker を起動せず本体だけで応答するので軽い。
+      # --max-time を 30 秒にしないのは、スリープからの起動に 50 秒ほどかかり、起こせたのに失敗扱いになるため
+      - run: curl -fsS -o /dev/null --max-time 90 https://docs.tekitou.app/_health
