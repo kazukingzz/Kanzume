@@ -1,0 +1,18 @@
+name: Keep alive
+
+# Render の無料プランは 15 分アクセスがないとスリープするので、定期的に起こしておく。
+# cron は遅れることがあるので、絶対に寝かせない保証はない（起きるまでの最初の 1 回だけ待たされる）
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      # /_health は Worker を起動せず本体だけで応答するので軽い
+      - run: curl -fsS -o /dev/null --max-time 30 https://docs.tekitou.app/_health
