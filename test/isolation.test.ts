@@ -223,8 +223,20 @@ test("起動から一定時間が過ぎた子は、新しい子に入れ替わ�
 });
 
 async function waitClosed(w: ChildWorker) {
-  for (let i = 0; i < 300 && !w.closed; i++) await new Promise((r) => setTimeout(r, 10));
+  for (let i = 0; i < 300 && (!w.closed || alive(w.pid)); i++) await new Promise((r) => setTimeout(r, 10));
   assert.equal(w.closed, true);
+  assert.equal(alive(w.pid), false, "子のプロセスも終わっている");
+}
+
+function alive(pid: number | undefined): boolean {
+  if (pid === undefined) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // 別 uid の子には CAP_KILL がないと 0 も送れない（EPERM）が、プロセスはある
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
 // 訪問者や Worker の不具合で、子プロセス（同じサイトのほかのリクエスト）や本体を落とさない

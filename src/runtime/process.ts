@@ -233,6 +233,8 @@ export class ChildWorker {
   #watchdog: NodeJS.Timeout | null = null;
   #onMessage: ((m: Record<string, unknown>) => void) | null = null;
   #responseTimeoutMs = RESPONSE_TIMEOUT_MS;
+  /** 子の uid / gid（本体が root でないときは null） */
+  #ids: number | null = null;
 
   private constructor(release: Release, child: ChildProcess, socket: string, socketDir: string) {
     this.release = release;
@@ -270,6 +272,7 @@ export class ChildWorker {
     );
     // 起動の失敗（EACCES / EAGAIN など）。リスナーがないと本体ごと落ちる
     child.on("error", (err) => {
+      if ((err as NodeJS.ErrnoException).syscall === "kill") return this.#killAsChild(err);
       console.error(`[runtime] Worker のプロセスでエラー（${release.manifest.name}）:`, err.message);
       this.#kill();
       this.#cleanup();
@@ -348,6 +351,7 @@ export class ChildWorker {
       },
     );
     const worker = new ChildWorker(release, child, socket, socketDir);
+    worker.#ids = ids;
     if (options.responseTimeoutMs !== undefined) worker.#responseTimeoutMs = options.responseTimeoutMs;
     try {
       await new Promise<void>((resolve, reject) => {
@@ -526,6 +530,28 @@ export class ChildWorker {
     if (this.#retireTimer) clearTimeout(this.#retireTimer);
     if (this.#watchdog) clearInterval(this.#watchdog);
     this.#child.kill("SIGKILL");
+  }
+
+  /**
+   * 本体から SIGKILL を送れなかったとき、子と同じ uid のプロセスから送り直す。
+   * child.kill だけにしないのは、CAP_KILL のない環境（Render など）では root でも別 uid の子に送れず（EPERM）、
+   * 本体からは止めたことになったまま子がメモリを持ち続けるため。stdin を閉じて終わらせる方法にしないのは、
+   * イベントループを止めた子（#watch で止める相手）はそれでは終わらないため
+   */
+  #killAsChild(err: Error): void {
+    const pid = this.#child.pid;
+    const name = this.release.manifest.name;
+    if (this.#ids === null || pid === undefined) {
+      console.error(`[runtime] Worker のプロセスを止められませんでした（${name}）:`, err.message);
+      return;
+    }
+    const killer = spawn("kill", ["-9", String(pid)], { uid: this.#ids, gid: this.#ids, stdio: "ignore", env: { PATH: process.env.PATH ?? "" } });
+    killer.on("error", (e) => console.error(`[runtime] Worker のプロセスを止められませんでした（${name}）:`, e.message));
+    killer.on("exit", (code) => {
+      if (code !== 0 && this.#child.exitCode === null && this.#child.signalCode === null) {
+        console.error(`[runtime] Worker のプロセスを止められませんでした（${name}）: kill が ${code} で終了`);
+      }
+    });
   }
 }
 
