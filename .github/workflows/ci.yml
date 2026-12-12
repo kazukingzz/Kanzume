@@ -15,17 +15,11 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: test (${{ matrix.user }})
+  # 一般ユーザー（Node の権限モデルだけで Worker を分ける）。静的なチェックもここでまとめて行う
+  normal:
     runs-on: ubuntu-latest
     # テストが止まったときに、何時間も動き続けないように
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        # normal: 一般ユーザー（Node の権限モデルだけで Worker を分ける）
-        # root:   本番の Docker イメージと同じく root（Worker の子プロセスをサイトごとの別ユーザーで動かす）
-        user: [normal, root]
     steps:
       - uses: actions/checkout@v4
 
@@ -37,7 +31,6 @@ jobs:
       - run: npm ci
 
       - name: フォーマットとリント
-        if: matrix.user == 'normal'
         run: npx biome ci .
 
       - name: 型チェック
@@ -50,12 +43,24 @@ jobs:
           node --check action/deploy.mjs
           node --check action/cjs.mjs
 
-      - name: テスト（一般ユーザー）
-        if: matrix.user == 'normal'
+      - name: テスト
         run: npm test
 
-      - name: テスト（root）
-        if: matrix.user == 'root'
+  # 本番の Docker イメージと同じく root（Worker の子プロセスをサイトごとの別ユーザーで動かす）
+  root:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: テスト
         # 子プロセス（uid 20000〜）が Node とテスト用の一時ディレクトリを読めるようにしてから、root で動かす
         run: |
           sudo chmod o+rx "$(dirname "$(dirname "$(command -v node)")")"
