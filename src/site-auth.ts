@@ -8,7 +8,6 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { allowCredentialsFor } from "./admin/passkeys.ts";
 import { Challenges } from "./admin/session.ts";
 import { readBody, requestOrigin, sendJson, sendText } from "./http.ts";
-import { bearerChallenge, checkAccessToken, SiteOAuth } from "./site-oauth.ts";
 import type { Sites } from "./sites.ts";
 
 export interface SitePasskey {
@@ -78,21 +77,17 @@ export function createSiteSession(access: SiteAccess, site: string, credentialId
   return `${credentialId}.${issued}.${sign(access.secret, site, credentialId, issued)}`;
 }
 
-/** 署名が合い、期限内で、そのパスキーがまだ登録されていれば、そのパスキーの ID */
-export function siteSessionCredential(access: SiteAccess, site: string, token: string, now = Date.now()): string | null {
+/** 署名が合い、期限内で、そのパスキーがまだ登録されているか */
+export function checkSiteSession(access: SiteAccess, site: string, token: string, now = Date.now()): boolean {
   const [credentialId, issued, mac, extra] = token.split(".");
-  if (!credentialId || !issued || !mac || extra !== undefined || !/^\d+$/.test(issued)) return null;
+  if (!credentialId || !issued || !mac || extra !== undefined || !/^\d+$/.test(issued)) return false;
   const age = now - Number(issued);
-  if (age < 0 || age > SITE_SESSION_MAX_AGE * 1000) return null;
+  if (age < 0 || age > SITE_SESSION_MAX_AGE * 1000) return false;
   const expected = Buffer.from(sign(access.secret, site, credentialId, issued));
   const given = Buffer.from(mac);
-  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null;
-  return access.passkeys.some((p) => p.id === credentialId) ? credentialId : null;
+  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return false;
+  return access.passkeys.some((p) => p.id === credentialId);
 }
-
-/** 署名が合い、期限内で、そのパスキーがまだ登録されているか */
-export const checkSiteSession = (access: SiteAccess, site: string, token: string, now = Date.now()): boolean =>
-  siteSessionCredential(access, site, token, now) !== null;
 
 /** 同じ名前の Cookie をすべて（親ドメインに付けた同名の Cookie があっても、本物を見落とさない） */
 function cookieValues(req: IncomingMessage, name: string): string[] {
@@ -159,7 +154,6 @@ document.getElementById("login").addEventListener("click", async () => {
 export class SiteAuth {
   #sites: Sites;
   #challenges = new Challenges();
-  #oauth = new SiteOAuth();
 
   constructor(sites: Sites) {
     this.#sites = sites;
@@ -173,9 +167,6 @@ export class SiteAuth {
     const access = this.#sites.settings(site).access;
     if (!access) return false;
     const method = req.method ?? "GET";
-    let session: string | null = null;
-    for (const token of cookieValues(req, SITE_SESSION_COOKIE)) session ??= siteSessionCredential(access, site, token);
-    if (await this.#oauth.handle(req, res, site, access, pathname, search, session)) return true;
     if (pathname === SITE_LOGIN_PATH && (method === "GET" || method === "HEAD")) {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
       res.end(method === "HEAD" ? undefined : loginPage(site));
@@ -195,20 +186,14 @@ export class SiteAuth {
       await this.#verify(req, res, site, rpId);
       return true;
     }
-    if (session) return false;
-    // MCP クライアントなど、ブラウザ以外は OAuth で受け取ったトークンで入る。トークンは Kanzume のものなので、サイトの Worker には渡さない
-    const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "")?.[1];
-    if (bearer && checkAccessToken(access, site, bearer)) {
-      delete req.headers.authorization;
-      return false;
-    }
+    if (cookieValues(req, SITE_SESSION_COOKIE).some((token) => checkSiteSession(access, site, token))) return false;
 
     const accept = String(req.headers.accept ?? "");
-    if ((method === "GET" || method === "HEAD") && accept.includes("text/html") && !bearer) {
+    if ((method === "GET" || method === "HEAD") && accept.includes("text/html")) {
       res.writeHead(302, { location: `${SITE_LOGIN_PATH}?next=${encodeURIComponent(`${pathname}${search}`)}`, "cache-control": "no-store" });
       res.end();
     } else {
-      sendText(res, 401, "ログインが必要です", { "cache-control": "no-store", "www-authenticate": bearerChallenge(req, bearer ? "invalid_token" : undefined) });
+      sendText(res, 401, "ログインが必要です", { "cache-control": "no-store" });
     }
     return true;
   }
