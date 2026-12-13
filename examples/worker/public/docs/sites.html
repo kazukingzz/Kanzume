@@ -89,6 +89,9 @@
 <li>許可したパスキーを削除するか、ログインをやめると、そのトークンは使えなくなります。</li>
 <li>ログインを必須にしたサイトでは、<code>/.well-known/oauth-protected-resource</code>・<code>/.well-known/oauth-authorization-server</code>・<code>/_kanzume/oauth/</code> を Kanzume が受けます。</li>
 </ul>
+<h2 id="backup">バックアップの間隔</h2>
+<p>「サイト設定 &gt; バックアップ」で、このサイトの Worker が KV / R2 に書き込んだときに保存する間隔（5〜10080 分）を決められます。書き込みがあると、前回のバックアップからその分数が過ぎたところで<a href="/docs/backup">バックアップ</a>します。空にすると、全体の定期実行（既定 1 時間ごと）だけになります。<code>KANZUME_BACKUP_URL</code> を設定していると出てきて、変えられるのは管理者だけです。</p>
+<p>再デプロイや再起動で <code>/data</code> が消える環境（Render の無料プランなど）では、最後のバックアップより後の書き込みは失われます。KV にユーザーのデータを書くサイトは短めにしておき、Kanzume を再デプロイする前には「管理者設定 &gt; バックアップ」の「今すぐバックアップ」を押してください。</p>
 <h2>サイトを削除する</h2>
 <p>「サイト設定 &gt; サイトの削除」で、公開を止め、KV / R2 のデータ・デプロイ履歴・ログと、同じ名前のリポジトリをすべて削除します。</p>
     <nav class="docs-pager"><a href="/docs/setup">← 立てる</a><a href="/docs/deploy">デプロイ →</a></nav>
