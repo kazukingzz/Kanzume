@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 import { ADMIN_PATH } from "./admin/handler.ts";
 import { assetPath, matchAsset, notFoundAsset, serveAssets } from "./bindings/assets.ts";
 import type { AdminState } from "./admin/state.ts";
@@ -27,8 +28,8 @@ interface Deps {
   handleHook(req: IncomingMessage, res: ServerResponse): Promise<void>;
   observability: Observability;
   siteAuth: SiteAuth;
-  /** Worker が KV / R2 に書き込んだとき（バックアップを早めるため） */
-  onSiteData?: () => void;
+  /** Worker を呼ぶ前に呼ぶ。返した関数は、その呼び出しで KV / R2 に書き込みがあったときに呼ぶ（サイトごとの間隔でバックアップするため） */
+  watchSiteData?: (site: string) => (() => void) | undefined;
 }
 
 const EMPTY = `<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Kanzume</title>
@@ -98,7 +99,7 @@ export function createRouter({
   handleHook,
   observability,
   siteAuth,
-  onSiteData,
+  watchSiteData,
 }: Deps) {
   async function handleSite(req: IncomingMessage, res: ServerResponse, release: Release, pathname: string, search: string) {
     // 管理画面のセッション（https では Path=/ なので、ルートのサイトへのリクエストにも付く）とログインの Cookie は、サイトの Worker に見せない。
@@ -116,11 +117,11 @@ export function createRouter({
     const invocation = new Invocation(release.manifest.name, release.id, request, `${pathname}${search}`);
     let waitUntil: Promise<unknown>[] = [];
     const { kvNamespaces, r2Buckets } = release.manifest;
-    const watchData = onSiteData && (kvNamespaces.length > 0 || r2Buckets.length > 0);
-    const dataBefore = watchData ? siteDataSignature(release.siteDir) : "";
+    const onData = kvNamespaces.length > 0 || r2Buckets.length > 0 ? watchSiteData?.(path.basename(release.siteDir)) : undefined;
+    const dataBefore = onData ? siteDataSignature(release.siteDir) : "";
     const finished = (status: number, duration: number) => {
       observability.record(invocation, status, duration);
-      if (watchData && siteDataSignature(release.siteDir) !== dataBefore) onSiteData();
+      if (onData && siteDataSignature(release.siteDir) !== dataBefore) onData();
     };
 
     const response = await runInvocation(invocation, async () => {

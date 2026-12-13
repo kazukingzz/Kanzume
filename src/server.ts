@@ -129,7 +129,12 @@ export async function createServer(config: Config, options: { github?: Partial<G
   const { handleDeploy, handleReport } = createDeployHandler(deps);
   const handle = createRouter({
     ...deps,
-    onSiteData: backup ? () => backup.requestSoon() : undefined,
+    watchSiteData: backup
+      ? (site: string) => {
+          const minutes = sites.settings(site).backupIntervalMinutes;
+          return minutes ? () => backup.requestWithin(minutes * 60_000) : undefined;
+        }
+      : undefined,
     handleAdmin: createAdminHandler(deps),
     handleDeploy,
     handleReport,

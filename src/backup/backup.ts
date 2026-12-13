@@ -312,6 +312,10 @@ export class Backup {
   #metaDb: DatabaseSync | null = null;
   #soon: NodeJS.Timeout | null = null;
   #interval: NodeJS.Timeout | null = null;
+  /** requestWithin の予約（時刻とタイマー） */
+  #due: { at: number; timer: NodeJS.Timeout } | null = null;
+  /** 最後にバックアップを始めた時刻。起動直後は、/data が最新の世代と同じなので起動した時刻にする */
+  #lastStartedAt = Date.now();
 
   constructor(config: BackupConfig, dataDir: string, store: BackupStore = createBackupStore(config)) {
     this.config = config;
@@ -339,16 +343,29 @@ export class Backup {
   stop(): void {
     if (this.#interval) clearInterval(this.#interval);
     if (this.#soon) clearTimeout(this.#soon);
-    this.#interval = this.#soon = null;
+    if (this.#due) clearTimeout(this.#due.timer);
+    this.#interval = this.#soon = this.#due = null;
   }
 
   /**
-   * 変更があったときに呼ぶ。少し待ってまとめてバックアップする。
-   * 呼ばれるたびに待ち直さないのは、KV への書き込みが続くサイトでバックアップがいつまでも先延ばしにされないようにするため
-   * （最初の変更から DEBOUNCE_MS 後に 1 回。そのあとの変更は次の回で拾う）
+   * サイトのデータ（KV / R2）が変わったときに呼ぶ。前回のバックアップを始めてから withinMs が過ぎたところでバックアップする。
+   * 書き込みのたびに予約し直して先延ばしにしないよう、すでにそれより早い予約があればそのままにする
    */
+  requestWithin(withinMs: number): void {
+    const at = Math.max(Date.now(), this.#lastStartedAt + withinMs);
+    if (this.#due && this.#due.at <= at) return;
+    if (this.#due) clearTimeout(this.#due.timer);
+    const timer = setTimeout(() => {
+      this.#due = null;
+      void this.backupNow("サイトのデータ").catch(() => {});
+    }, at - Date.now());
+    timer.unref();
+    this.#due = { at, timer };
+  }
+
+  /** 変更があったときに呼ぶ。少し待ってまとめてバックアップする */
   requestSoon(): void {
-    if (this.#soon) return;
+    if (this.#soon) clearTimeout(this.#soon);
     this.#soon = setTimeout(() => {
       this.#soon = null;
       void this.backupNow("変更").catch(() => {});
@@ -514,7 +531,8 @@ export class Backup {
   }
 
   async #backup(reason: string): Promise<BackupRun> {
-    const at = new Date().toISOString();
+    this.#lastStartedAt = Date.now();
+    const at = new Date(this.#lastStartedAt).toISOString();
     const done = (run: Omit<BackupRun, "at" | "reason">) => {
       this.lastBackup = { at, reason, ...run };
       return this.lastBackup;

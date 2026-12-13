@@ -25,6 +25,8 @@ export interface SiteSettings {
   managedFiles?: SiteManagedFiles;
   /** ログインを必須にしているときの、登録したパスキー。なければ誰でも見られる */
   access?: SiteAccess;
+  /** KV / R2 に書き込みがあったら、前回のバックアップからこの分数が過ぎたところでバックアップする。なければ全体の定期バックアップだけ */
+  backupIntervalMinutes?: number;
 }
 
 export interface SettingsPatch {
@@ -34,7 +36,13 @@ export interface SettingsPatch {
   secrets?: Record<string, string | null>;
   /** Kanzume が代わりに返すファイルの上書き（リクエストの本文のまま。ここで確かめる）。書いていないファイルはそのまま */
   managedFiles?: unknown;
+  /** null は解除（全体の定期バックアップだけにする） */
+  backupIntervalMinutes?: number | null;
 }
+
+/** サイトごとのバックアップの間隔（分）の範囲 */
+export const SITE_BACKUP_MIN_MINUTES = 5;
+export const SITE_BACKUP_MAX_MINUTES = 7 * 24 * 60;
 
 export class SettingsError extends UserFacingError {}
 
@@ -74,7 +82,12 @@ export function readSiteSettings(siteDir: string): SiteSettings {
     // 手で書き換えられて壊れていたら、上書きなし（全体の既定に従う）として扱う
     managedFiles: raw.managedFiles ? safeSiteManagedFiles(raw.managedFiles) : undefined,
     access: parseSiteAccess(raw.access),
+    backupIntervalMinutes: validBackupMinutes(raw.backupIntervalMinutes) ? raw.backupIntervalMinutes : undefined,
   };
+}
+
+function validBackupMinutes(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) >= SITE_BACKUP_MIN_MINUTES && (value as number) <= SITE_BACKUP_MAX_MINUTES;
 }
 
 function safeSiteManagedFiles(raw: unknown): SiteManagedFiles | undefined {
@@ -273,6 +286,11 @@ export class Sites {
       const files = normalizeSiteManagedFiles(patch.managedFiles, current.managedFiles);
       if (Object.keys(files).length) next.managedFiles = files;
       else delete next.managedFiles;
+    }
+    if (patch.backupIntervalMinutes !== undefined) {
+      if (patch.backupIntervalMinutes === null) delete next.backupIntervalMinutes;
+      else if (validBackupMinutes(patch.backupIntervalMinutes)) next.backupIntervalMinutes = patch.backupIntervalMinutes;
+      else throw new SettingsError(`バックアップの間隔は ${SITE_BACKUP_MIN_MINUTES}〜${SITE_BACKUP_MAX_MINUTES} の整数（分）にしてください`);
     }
     if (patch.vars !== undefined) next.vars = checkEnv("環境変数", patch.vars);
     if (patch.secrets !== undefined) {

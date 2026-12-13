@@ -599,37 +599,63 @@ test("マニフェストのパスは、相対・正規化済みで、決まっ�
   }
 });
 
-test("Worker が KV / R2 に書き込んだときだけバックアップを予約し、続けて書き込んでも先延ばしにしない", async (t) => {
+test("間隔を設定したサイトの Worker が KV / R2 に書き込んだときだけ、その間隔でバックアップを予約する", async (t) => {
   const { make } = configs(t);
   const app = await boot(t, make());
   await setup(app);
-  let requested = 0;
-  const original = app.backup.requestSoon.bind(app.backup);
-  app.backup.requestSoon = () => {
-    requested++;
-    original();
+  const requested: number[] = [];
+  app.backup.requestWithin = (ms) => {
+    requested.push(ms);
+  };
+  // 書き込みの確認は応答を返したあとに行うので、本文を読み終えてから少し待って数える
+  const send = async (path: string, method = "GET") => {
+    const res = await fetch(`${app.base}${path}`, { method });
+    assert.equal(res.status, 200);
+    await res.text();
+    await new Promise((r) => setTimeout(r, 200));
   };
 
-  assert.equal((await fetch(`${app.base}/a`)).status, 200);
-  assert.equal(requested, 0, "読むだけなら予約しない");
-  assert.equal((await fetch(`${app.base}/c`, { method: "PUT" })).status, 200);
-  assert.equal(requested, 1, "書き込んだら予約する");
+  await send("/c", "PUT");
+  assert.deepEqual(requested, [], "間隔を設定していなければ、定期バックアップだけ");
 
-  // 予約は最初の変更から一度だけで、続く変更で待ち直さない
-  let fired = 0;
-  const realBackupNow = app.backup.backupNow.bind(app.backup);
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  app.backup.backupNow = async (reason) => {
-    fired++;
-    return realBackupNow(reason);
+  await app.sites.updateSettings("app", { backupIntervalMinutes: 5 });
+  await send("/a");
+  assert.deepEqual(requested, [], "読むだけなら予約しない");
+  await send("/d", "PUT");
+  assert.deepEqual(requested, [5 * 60_000], "書き込んだら設定の間隔で予約する");
+
+  await app.sites.updateSettings("app", { backupIntervalMinutes: null });
+  await send("/e", "PUT");
+  assert.deepEqual(requested, [5 * 60_000], "解除したら予約しない");
+});
+
+test("予約は前回のバックアップを始めてから間隔が過ぎたところで 1 回だけ動き、書き込みが続いても先延ばしにしない", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-13T00:00:00Z") });
+  const backup = new Backup(configs(t).make().backup!, tmpDir(t));
+  t.after(() => backup.stop());
+  const fired: number[] = [];
+  backup.backupNow = async () => {
+    fired.push(Date.now());
+    return { at: new Date().toISOString(), reason: "test", ok: true };
   };
-  app.backup.stop();
-  original();
-  t.mock.timers.tick(20_000);
-  original();
-  t.mock.timers.tick(10_000);
-  assert.equal(fired, 1, "書き込みが続いても、最初の変更から 30 秒で一度バックアップする");
-  t.mock.timers.reset();
+  const start = Date.now();
+
+  t.mock.timers.tick(2 * 60_000);
+  backup.requestWithin(5 * 60_000);
+  t.mock.timers.tick(2 * 60_000);
+  backup.requestWithin(5 * 60_000);
+  t.mock.timers.tick(60_000 - 1);
+  assert.deepEqual(fired, [], "前回（起動時）から 5 分たつまでは待つ");
+  t.mock.timers.tick(1);
+  assert.deepEqual(fired, [start + 5 * 60_000], "2 回目の書き込みで待ち直さない");
+
+  // 短い間隔の予約が来たら、それに合わせて早める
+  backup.requestWithin(60 * 60_000);
+  backup.requestWithin(10 * 60_000);
+  t.mock.timers.tick(10 * 60_000);
+  assert.equal(fired.length, 2);
+  t.mock.timers.tick(60 * 60_000);
+  assert.equal(fired.length, 2, "遅い方の予約は残らない");
 });
 
 test("世代は、直近 1 時間のものは keep 個まで、それより前は 1 時間に 1 つに間引いて keep 個残す", () => {

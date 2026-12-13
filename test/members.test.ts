@@ -673,3 +673,23 @@ test("管理者はメンバーに扱えるサイトを足せる（未デプロ�
   assert.equal(app.sites.root, null);
   assert.equal((await api("/root-site", "POST", { name: "blog" })).status, 403);
 });
+
+test("サイトのバックアップの間隔は管理者だけが変えられ、範囲外の値は保存しない", async (t) => {
+  const app = await start(t);
+  await app.deploy("blog");
+  const { api } = await member(app, ["blog"]);
+  assert.equal((await api("/sites/blog/backup")).status, 403);
+  assert.equal((await api("/sites/blog/backup", "PUT", { intervalMinutes: 5 })).status, 403);
+
+  for (const bad of [4, 5.5, 7 * 24 * 60 + 1, "5"]) {
+    assert.equal((await app.admin("/sites/blog/backup", "PUT", { intervalMinutes: bad })).status, 400, String(bad));
+  }
+  const saved = await app.admin("/sites/blog/backup", "PUT", { intervalMinutes: 5 });
+  assert.equal(saved.status, 200);
+  assert.equal(((await saved.json()) as { intervalMinutes: number }).intervalMinutes, 5);
+  assert.equal(app.sites.settings("blog").backupIntervalMinutes, 5);
+
+  const cleared = await app.admin("/sites/blog/backup", "PUT", { intervalMinutes: null });
+  assert.equal(((await cleared.json()) as { intervalMinutes: number | null }).intervalMinutes, null);
+  assert.equal(app.sites.settings("blog").backupIntervalMinutes, undefined);
+});

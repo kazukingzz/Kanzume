@@ -1,6 +1,6 @@
 /** サイトの一覧・追加・設定・メンバーと招待・削除・デプロイの履歴 */
 import { siteOrigin } from "../../http.ts";
-import { normalizeSiteName, type SettingsPatch } from "../../sites.ts";
+import { normalizeSiteName, SITE_BACKUP_MAX_MINUTES, SITE_BACKUP_MIN_MINUTES, type SettingsPatch } from "../../sites.ts";
 import { PROJECT_NAME } from "../../store.ts";
 import { ADMIN_PATH, type Ctx, fail, forbidden, isRecord, type Route, userOf } from "../context.ts";
 import { INVITE_TTL_MS } from "../state.ts";
@@ -34,7 +34,38 @@ function siteInfo(ctx: Ctx, name: string) {
   };
 }
 
+/** サイトごとのバックアップの間隔（管理画面の表示用に、全体の設定と範囲も返す） */
+function siteBackupView(ctx: Ctx) {
+  const { backup, sites } = ctx.deps;
+  return {
+    enabled: Boolean(backup),
+    globalIntervalMinutes: backup ? Math.round(backup.config.intervalMs / 60_000) : null,
+    intervalMinutes: sites.settings(ctx.site.name).backupIntervalMinutes ?? null,
+    min: SITE_BACKUP_MIN_MINUTES,
+    max: SITE_BACKUP_MAX_MINUTES,
+  };
+}
+
 export const siteRoutes: Route[] = [
+  {
+    method: "GET",
+    path: "/api/sites/:site/backup",
+    auth: "siteAdmin",
+    handle: siteBackupView,
+  },
+  {
+    // 短くするとすべてのサイトを含む世代が増える（保存先の容量と通信を使う）ので、管理者だけが変える
+    method: "PUT",
+    path: "/api/sites/:site/backup",
+    auth: "siteAdmin",
+    handle: async (ctx) => {
+      const body = await ctx.body();
+      const value = body.intervalMinutes;
+      if (value !== null && typeof value !== "number") fail(400, "intervalMinutes は数か null にしてください");
+      await ctx.deps.sites.updateSettings(ctx.site.name, { backupIntervalMinutes: value as number | null });
+      return siteBackupView(ctx);
+    },
+  },
   {
     method: "GET",
     path: "/api/sites",
