@@ -242,35 +242,29 @@ export class SiteOAuth {
     return true;
   }
 
-  /** 戻り先を確かめるまでのエラーは画面に出し、確かめたあとのエラーは戻り先に返す（知らない URL へは飛ばさない） */
-  #parseAuthorize(access: SiteAccess, site: string, origin: string, q: URLSearchParams): { params: AuthorizeParams } | { page: string } | { redirect: string } {
+  /**
+   * 認可の画面を出す前のエラーは、戻り先へ返さず画面に出す。クライアントは誰でも登録できるので、
+   * 壊したリクエストで許可の画面を見せずに好きな URL へ飛ばされないようにする
+   */
+  #parseAuthorize(access: SiteAccess, site: string, origin: string, q: URLSearchParams): { params: AuthorizeParams } | { page: string } {
     const clientId = q.get("client_id") ?? "";
     const client = unseal<ClientPayload>(access, site, "client", clientId);
     if (!client || !Array.isArray(client.r))
       return { page: "このアプリは登録されていないか、登録し直す必要があります（サイトのログインを作り直すと、登録は無効になります）" };
     const redirectUri = q.get("redirect_uri") ?? (client.r.length === 1 ? client.r[0] : "");
     if (!client.r.includes(redirectUri)) return { page: "戻り先の URL が、アプリの登録と一致しません" };
-    const state = q.get("state");
-    const fail = (error: string, description: string) => {
-      const url = new URL(redirectUri);
-      url.searchParams.set("error", error);
-      url.searchParams.set("error_description", description);
-      if (state !== null) url.searchParams.set("state", state);
-      url.searchParams.set("iss", origin);
-      return { redirect: url.href };
-    };
-    if (q.get("response_type") !== "code") return fail("unsupported_response_type", "response_type は code だけです");
+    if (q.get("response_type") !== "code") return { page: "response_type は code だけです" };
     const challenge = q.get("code_challenge") ?? "";
-    if (q.get("code_challenge_method") !== "S256" || !/^[A-Za-z0-9._~-]{43,128}$/.test(challenge)) return fail("invalid_request", "PKCE（S256）が必要です");
+    if (q.get("code_challenge_method") !== "S256" || !/^[A-Za-z0-9._~-]{43,128}$/.test(challenge)) return { page: "PKCE（S256）が必要です" };
     const resource = q.get("resource");
     if (resource !== null) {
       let ok = false;
       try {
         ok = new URL(resource).origin === origin;
       } catch {}
-      if (!ok) return fail("invalid_target", "resource はこのサイトの URL にしてください");
+      if (!ok) return { page: "resource はこのサイトの URL にしてください" };
     }
-    return { params: { clientId, client, redirectUri, challenge, state } };
+    return { params: { clientId, client, redirectUri, challenge, state: q.get("state") } };
   }
 
   async #authorize(
@@ -313,11 +307,6 @@ export class SiteOAuth {
     if ("page" in parsed) {
       res.writeHead(400, html);
       res.end(errorPage(parsed.page));
-      return true;
-    }
-    if ("redirect" in parsed) {
-      res.writeHead(302, { location: parsed.redirect, "cache-control": "no-store" });
-      res.end();
       return true;
     }
     const { params } = parsed;

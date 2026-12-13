@@ -224,6 +224,9 @@ test("許可は認可画面から送ったものだけ受け、やめると acce
   });
   assert.equal(unknown.status, 400, "登録と違う戻り先へはリダイレクトしない");
   assert.equal(unknown.headers.get("location"), null);
+  const malformed = await site(`/_kanzume/oauth/authorize${query.replace("response_type=code", "response_type=token")}`, { headers: { cookie } });
+  assert.equal(malformed.status, 400, "許可の画面を出す前のエラーは、登録した戻り先にも飛ばさない");
+  assert.equal(malformed.headers.get("location"), null);
 });
 
 test("許可したパスキーを消すとトークンは使えなくなり、別のサイトのトークンも使えない", async (t) => {
