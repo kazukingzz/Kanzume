@@ -30,6 +30,24 @@ export async function removeSitePasskeysOf(sites: Sites, userId: string, siteNam
 export const siteAccessRoutes: Route[] = [
   {
     method: "GET",
+    path: "/api/sites/:site/access/exceptions",
+    auth: "siteAdmin",
+    handle: (ctx) => ({ paths: ctx.deps.sites.settings(ctx.site.name).loginExceptions ?? [] }),
+  },
+  {
+    // 指定したパスは誰でも開ける（守るのは Worker になる）ので、管理者だけが変える
+    method: "PUT",
+    path: "/api/sites/:site/access/exceptions",
+    auth: "siteAdmin",
+    handle: async (ctx) => {
+      const { paths } = await ctx.body();
+      if (!Array.isArray(paths)) fail(400, "paths はパスの配列にしてください");
+      const settings = await ctx.deps.sites.updateSettings(ctx.site.name, { loginExceptions: paths as string[] });
+      return { paths: settings.loginExceptions ?? [] };
+    },
+  },
+  {
+    method: "GET",
     path: "/api/sites/:site/access",
     auth: "site",
     handle: (ctx) => {

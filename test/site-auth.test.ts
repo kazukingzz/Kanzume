@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { checkSiteSession, createSiteSession, parseSiteAccess, safeNext, SITE_SESSION_MAX_AGE } from "../src/site-auth.ts";
+import {
+  checkSiteSession,
+  createSiteSession,
+  isLoginException,
+  loginExceptionError,
+  parseSiteAccess,
+  safeNext,
+  SITE_SESSION_MAX_AGE,
+} from "../src/site-auth.ts";
+import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { readSiteSettings } from "../src/sites.ts";
 import { type App, startApp } from "./fixtures.ts";
-import { tarGz, tmpDir } from "./helpers.ts";
+import { tarGz, tmpDir, toCjs } from "./helpers.ts";
 import { SoftAuthenticator } from "./webauthn.ts";
 
 const access = { secret: "s", passkeys: [{ id: "cred", publicKey: "AAAA", counter: 0, createdAt: "", name: "" }] };
@@ -246,4 +255,87 @@ test("デプロイに失敗して戻すのは環境変数とシークレット�
   await app.sites.restoreSettings("blog", before);
   const after = app.sites.settings("blog");
   assert.deepEqual({ vars: after.vars, secrets: after.secrets, subdomain: after.subdomain }, { vars: { A: "1" }, secrets: {}, subdomain: "news" });
+});
+
+test("ログインなしで通すパスは、完全一致か末尾 /* の前方一致で、Worker が受け取るのと同じ形のパスで照らし合わせる", () => {
+  const patterns = ["/mcp", "/oauth/*"];
+  // ..%2f は URL では 1 つの区間のままなので、Worker にも /oauth/ の下として届く
+  for (const ok of ["/mcp", "/oauth/token", "/oauth/a/b", "/x/../mcp", "/oauth/%2e/token", "/oauth/..%2fsecret"])
+    assert.equal(isLoginException(patterns, ok), true, ok);
+  for (const ng of ["/mcp/", "/mcpx", "/oauth", "/oauthx/token", "/mcp/../secret", "/oauth/../secret", "/oauth/%2e%2e/secret", "/oauth\\..\\secret", "//mcp"])
+    assert.equal(isLoginException(patterns, ng), false, ng);
+  assert.equal(isLoginException([], "/mcp"), false);
+
+  for (const ok of ["/mcp", "/oauth/*", "/", "/.well-known/oauth-protected-resource/*"]) assert.equal(loginExceptionError(ok), null, ok);
+  for (const bad of ["mcp", "/*", "/a*", "/a/*/b", "/a?x", "/a b", "/a/../b", "/a/%2e/b", "/a\\b", "/x".repeat(101), 1, null])
+    assert.notEqual(loginExceptionError(bad), null, String(bad));
+});
+
+/** fetch はパスを正規化して送るので、. や .. を含むパスはそのまま送る */
+function rawGet(app: App, host: string, rawPath: string): Promise<{ status: number; body: string }> {
+  const { port } = new URL(app.base);
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, path: rawPath, headers: { "x-forwarded-host": host } }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (c) => (body += c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+test("ログインを必須にしたサイトでも、ログインなしで通すパスだけは Worker に届き、ほかのパスにはすり抜けられない", async (t) => {
+  const { app, admin, site } = await setup(t);
+  const worker = `export default { fetch(request) { return new Response("worker:" + new URL(request.url).pathname); } };`;
+  const config = JSON.stringify({ name: "blog", main: "src/index.ts", compatibility_date: "2026-10-01" });
+  const res = await app.deploy(tarGz(t, { "wrangler.json": config, ...toCjs(t, { "worker/index.js": worker }) }), { site: "blog" });
+  assert.equal(res.status, 200);
+  assert.equal((await register(admin, new SoftAuthenticator())).status, 200);
+  const host = `blog.${ROOT}`;
+  assert.equal((await site(host, "/mcp")).status, 401, "設定するまではログインが要る");
+
+  const saved = await admin("/sites/blog/access/exceptions", "PUT", { paths: ["/mcp", "/oauth/*"] });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(await saved.json(), { paths: ["/mcp", "/oauth/*"] });
+
+  assert.equal(await (await site(host, "/mcp", { method: "POST", body: "{}" })).text(), "worker:/mcp");
+  assert.equal(await (await site(host, "/oauth/token?x=1")).text(), "worker:/oauth/token");
+  assert.equal((await site(host, "/notes")).status, 401, "ほかのパスはログインが要る");
+  assert.equal((await site(host, "/oauth")).status, 401, "前方一致は /oauth/ の下だけ");
+  for (const raw of ["/mcp/../notes", "/oauth/../notes", "/oauth/%2e%2e/notes", "/oauth/%2E%2E/notes", "/oauth\\..\\notes"]) {
+    const r = await rawGet(app, host, raw);
+    assert.equal(r.status, 401, raw);
+    assert.doesNotMatch(r.body, /worker:/, raw);
+  }
+  assert.equal((await rawGet(app, host, "/x/../mcp")).body, "worker:/mcp", "Worker に /mcp として届くものは通す");
+
+  assert.equal((await admin("/sites/blog/access/exceptions", "PUT", { paths: ["/*"] })).status, 400);
+  assert.equal((await admin("/sites/blog/access/exceptions", "PUT", { paths: ["/a/../b"] })).status, 400);
+  assert.equal((await admin("/sites/blog/access/exceptions", "PUT", { paths: Array.from({ length: 21 }, (_, i) => `/p${i}`) })).status, 400);
+  assert.equal((await admin("/sites/blog/access/exceptions", "PUT", { paths: "/mcp" })).status, 400);
+  assert.deepEqual(app.sites.settings("blog").loginExceptions, ["/mcp", "/oauth/*"], "不正な値では変わらない");
+
+  assert.deepEqual(await (await admin("/sites/blog/access/exceptions", "PUT", { paths: [] })).json(), { paths: [] });
+  assert.equal((await site(host, "/mcp")).status, 401, "空にすると、またログインが要る");
+});
+
+test("ログインなしで通すパスは管理者だけが変えられ、settings.json の壊れた値は使わない", async (t) => {
+  const { app } = await setup(t);
+  const user = await app.state.createUser("参加者", "member", ["blog"]);
+  const cookie = `kanzume_session=${await app.state.createSession(user.id)}`;
+  const member = (method = "GET", body?: unknown) =>
+    fetch(`${app.base}/_admin/kanzume/api/sites/blog/access/exceptions`, {
+      method,
+      headers: { cookie, origin: `http://${ROOT}`, "x-forwarded-host": ROOT, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  assert.equal((await member()).status, 403);
+  assert.equal((await member("PUT", { paths: ["/mcp"] })).status, 403);
+  assert.equal(app.sites.settings("blog").loginExceptions, undefined);
+
+  const dir = tmpDir(t);
+  fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ vars: {}, secrets: {}, loginExceptions: ["/ok", "/*", "/a/../b", 3, "/ok/*"] }));
+  assert.deepEqual(readSiteSettings(dir).loginExceptions, ["/ok", "/ok/*"]);
 });

@@ -37,6 +37,41 @@ const webauthn = () => import("@simplewebauthn/server");
 
 export const newSiteAccessSecret = () => randomBytes(32).toString("base64url");
 
+/** ログインなしで Worker に通すパスの数と、1 つの長さの上限 */
+export const MAX_LOGIN_EXCEPTIONS = 20;
+const MAX_LOGIN_EXCEPTION_LENGTH = 200;
+
+/**
+ * Worker が受け取る URL のパス（. と .. の区間・%2e・\ を解決したもの）。生のパスで照らし合わせないのは、
+ * /mcp/../secret のようなリクエストが例外の /mcp/* に当たりつつ、Worker には /secret として届いてしまうため
+ */
+function workerPathname(pathname: string): string | null {
+  try {
+    return new URL(`http://x${pathname}`).pathname;
+  } catch {
+    return null;
+  }
+}
+
+/** ログインなしで通すパスの書き方（完全一致の /mcp か、末尾が /* の前方一致）を確かめる。正しくなければ理由 */
+export function loginExceptionError(pattern: unknown): string | null {
+  if (typeof pattern !== "string" || !pattern.startsWith("/")) return "/ で始めてください";
+  if (pattern.length > MAX_LOGIN_EXCEPTION_LENGTH) return `${MAX_LOGIN_EXCEPTION_LENGTH} 文字までにしてください`;
+  if (pattern === "/*") return "サイト全体は指定できません（ログインをやめてください）";
+  const base = pattern.endsWith("/*") ? pattern.slice(0, -1) : pattern;
+  if (/[*?#\s]/.test(base)) return "* は末尾の /* にだけ使えます。? # と空白は使えません";
+  if (workerPathname(base) !== base) return ". や .. の区間・%2e・\\ を含まない形で書いてください";
+  return null;
+}
+
+/** pathname（生のパス）が、ログインなしで通すパスに当たるか */
+export function isLoginException(patterns: readonly string[], pathname: string): boolean {
+  if (!patterns.length) return false;
+  const path = workerPathname(pathname);
+  if (path === null) return false;
+  return patterns.some((p) => (p.endsWith("/*") ? path.startsWith(p.slice(0, -1)) : path === p));
+}
+
 /**
  * settings.json の access。手で書き換えられて壊れていても、ログインなし（誰でも見られる）にはしない。
  * 読めるパスキーだけを残し、1 つもなければ誰も入れない（管理画面でログインをやめるか、パスキーを登録し直す）
@@ -187,6 +222,7 @@ export class SiteAuth {
       return true;
     }
     if (cookieValues(req, SITE_SESSION_COOKIE).some((token) => checkSiteSession(access, site, token))) return false;
+    if (isLoginException(this.#sites.settings(site).loginExceptions ?? [], pathname)) return false;
 
     const accept = String(req.headers.accept ?? "");
     if ((method === "GET" || method === "HEAD") && accept.includes("text/html")) {

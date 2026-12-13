@@ -2,7 +2,7 @@ import { creationOptions, credentialJSON } from "../auth.js";
 import { api } from "../core/api.js";
 import { fill, h } from "../core/dom.js";
 import { fmtDate } from "../core/format.js";
-import { siteApi } from "../core/state.js";
+import { isAdmin, siteApi } from "../core/state.js";
 import { armed } from "../ui/common.js";
 
 // ---------- サイトのログイン（パスキー） ----------
@@ -82,5 +82,62 @@ export async function siteAccessCard() {
   });
 
   await load();
-  return h("section", { class: "card" }, h("h2", { text: "ログイン" }), note, list, h("div", { class: "actions" }, add), error);
+  return h(
+    "section",
+    { class: "card" },
+    h("h2", { text: "ログイン" }),
+    note,
+    list,
+    h("div", { class: "actions" }, add),
+    error,
+    isAdmin() ? await exceptionsSection() : null,
+  );
+}
+
+/** ログインなしで Worker に通すパス（管理者だけ）。1 行に 1 つ */
+async function exceptionsSection() {
+  const { paths } = await api(siteApi("/access/exceptions"));
+  const input = h("textarea", {
+    rows: "3",
+    spellcheck: "false",
+    autocomplete: "off",
+    autocapitalize: "off",
+    placeholder: "/mcp\n/oauth/token",
+    "aria-label": "ログインなしで通すパス",
+  });
+  input.value = paths.join("\n");
+  const error = h("div", { class: "error" });
+  const done = h("p", { class: "muted hint" });
+  const save = h("button", { class: "primary", text: "保存" });
+  save.addEventListener("click", async () => {
+    error.textContent = "";
+    done.textContent = "";
+    save.disabled = true;
+    try {
+      const lines = input.value
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const saved = await api(siteApi("/access/exceptions"), { method: "PUT", body: JSON.stringify({ paths: lines }) });
+      input.value = saved.paths.join("\n");
+      done.textContent = "保存しました。";
+    } catch (err) {
+      error.textContent = err.message;
+    } finally {
+      save.disabled = false;
+    }
+  });
+  return h(
+    "div",
+    {},
+    h("div", { class: "log-title", text: "ログインなしで通すパス" }),
+    h("p", {
+      class: "muted",
+      text: "ログインが必須でも、ここに書いたパスはログインなしで Worker に届きます（誰でも開けるので、Worker の側で守ってください）。1 行に 1 つ、/mcp のような完全一致か、/oauth/* のような末尾が /* の前方一致で書きます。",
+    }),
+    input,
+    h("div", { class: "actions" }, save),
+    error,
+    done,
+  );
 }

@@ -8,7 +8,7 @@ import { PROJECT_NAME, Store } from "./store.ts";
 import { UserFacingError } from "./errors.ts";
 import { MEMBER_DEPLOYED_FILE, ROOT_FILE, siteSettingsFile, sitesDir } from "./layout.ts";
 import { normalizeSiteManagedFiles, type SiteManagedFiles } from "./managed-files.ts";
-import { newSiteAccessSecret, parseSiteAccess, type SiteAccess } from "./site-auth.ts";
+import { loginExceptionError, MAX_LOGIN_EXCEPTIONS, newSiteAccessSecret, parseSiteAccess, type SiteAccess } from "./site-auth.ts";
 
 const MAX_VALUE = 5 * 1024;
 const MAX_TOTAL = 64 * 1024;
@@ -25,6 +25,8 @@ export interface SiteSettings {
   managedFiles?: SiteManagedFiles;
   /** ログインを必須にしているときの、登録したパスキー。なければ誰でも見られる */
   access?: SiteAccess;
+  /** ログインを必須にしていても、ログインなしで Worker に通すパス（site-auth.ts の isLoginException） */
+  loginExceptions?: string[];
   /** KV / R2 に書き込みがあったら、前回のバックアップからこの分数が過ぎたところでバックアップする。なければ全体の定期バックアップだけ */
   backupIntervalMinutes?: number;
 }
@@ -36,6 +38,8 @@ export interface SettingsPatch {
   secrets?: Record<string, string | null>;
   /** Kanzume が代わりに返すファイルの上書き（リクエストの本文のまま。ここで確かめる）。書いていないファイルはそのまま */
   managedFiles?: unknown;
+  /** 空の配列は解除 */
+  loginExceptions?: string[];
   /** null は解除（全体の定期バックアップだけにする） */
   backupIntervalMinutes?: number | null;
 }
@@ -82,6 +86,10 @@ export function readSiteSettings(siteDir: string): SiteSettings {
     // 手で書き換えられて壊れていたら、上書きなし（全体の既定に従う）として扱う
     managedFiles: raw.managedFiles ? safeSiteManagedFiles(raw.managedFiles) : undefined,
     access: parseSiteAccess(raw.access),
+    // 手で書き換えられて壊れたものは使わない（ほかの例外は残す）
+    loginExceptions: Array.isArray(raw.loginExceptions)
+      ? raw.loginExceptions.filter((p) => loginExceptionError(p) === null).slice(0, MAX_LOGIN_EXCEPTIONS)
+      : undefined,
     backupIntervalMinutes: validBackupMinutes(raw.backupIntervalMinutes) ? raw.backupIntervalMinutes : undefined,
   };
 }
@@ -286,6 +294,16 @@ export class Sites {
       const files = normalizeSiteManagedFiles(patch.managedFiles, current.managedFiles);
       if (Object.keys(files).length) next.managedFiles = files;
       else delete next.managedFiles;
+    }
+    if (patch.loginExceptions !== undefined) {
+      const list = [...new Set(patch.loginExceptions)];
+      if (list.length > MAX_LOGIN_EXCEPTIONS) throw new SettingsError(`ログインなしで通すパスは ${MAX_LOGIN_EXCEPTIONS} 個までです`);
+      for (const p of list) {
+        const why = loginExceptionError(p);
+        if (why) throw new SettingsError(`ログインなしで通すパス「${String(p).slice(0, 100)}」: ${why}`);
+      }
+      if (list.length) next.loginExceptions = list;
+      else delete next.loginExceptions;
     }
     if (patch.backupIntervalMinutes !== undefined) {
       if (patch.backupIntervalMinutes === null) delete next.backupIntervalMinutes;
