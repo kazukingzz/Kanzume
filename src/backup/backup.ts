@@ -342,9 +342,13 @@ export class Backup {
     this.#interval = this.#soon = null;
   }
 
-  /** 変更があったときに呼ぶ。少し待ってまとめてバックアップする */
+  /**
+   * 変更があったときに呼ぶ。少し待ってまとめてバックアップする。
+   * 呼ばれるたびに待ち直さないのは、KV への書き込みが続くサイトでバックアップがいつまでも先延ばしにされないようにするため
+   * （最初の変更から DEBOUNCE_MS 後に 1 回。そのあとの変更は次の回で拾う）
+   */
   requestSoon(): void {
-    if (this.#soon) clearTimeout(this.#soon);
+    if (this.#soon) return;
     this.#soon = setTimeout(() => {
       this.#soon = null;
       void this.backupNow("変更").catch(() => {});

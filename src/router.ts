@@ -10,6 +10,7 @@ import { GIT_PATH, HOOK_PATH } from "./git/server.ts";
 import { matchHost, parentHost, type Sites } from "./sites.ts";
 import type { Release } from "./store.ts";
 import { DONE_TIMEOUT_MS } from "./runtime/protocol.ts";
+import { siteDataSignature } from "./backup/data-watch.ts";
 import { MANAGED_PATHS, resolveManagedFile } from "./managed-files.ts";
 import { SITE_SESSION_COOKIE, type SiteAuth, siteRpId } from "./site-auth.ts";
 import { HOST_SESSION_COOKIE, SESSION_COOKIE } from "./admin/session.ts";
@@ -26,6 +27,8 @@ interface Deps {
   handleHook(req: IncomingMessage, res: ServerResponse): Promise<void>;
   observability: Observability;
   siteAuth: SiteAuth;
+  /** Worker が KV / R2 に書き込んだとき（バックアップを早めるため） */
+  onSiteData?: () => void;
 }
 
 const EMPTY = `<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Kanzume</title>
@@ -83,7 +86,20 @@ function workerFailure(release: Release, error: unknown): Response {
   return new Response("Worker threw exception", { status: 500, headers: { "content-type": "text/plain; charset=utf-8" } });
 }
 
-export function createRouter({ config, state, sites, runtime, handleAdmin, handleDeploy, handleReport, handleGit, handleHook, observability, siteAuth }: Deps) {
+export function createRouter({
+  config,
+  state,
+  sites,
+  runtime,
+  handleAdmin,
+  handleDeploy,
+  handleReport,
+  handleGit,
+  handleHook,
+  observability,
+  siteAuth,
+  onSiteData,
+}: Deps) {
   async function handleSite(req: IncomingMessage, res: ServerResponse, release: Release, pathname: string, search: string) {
     // 管理画面のセッション（https では Path=/ なので、ルートのサイトへのリクエストにも付く）とログインの Cookie は、サイトの Worker に見せない。
     // toWebRequest の extraHeaders で上書きしないのは、Cookie が 1 つも残らないときにヘッダーごと消せないため（ログインの確認は済んでいる）
@@ -99,6 +115,13 @@ export function createRouter({ config, state, sites, runtime, handleAdmin, handl
     const request = toWebRequest(req, `${requestOrigin(req)}${pathname}${search}`, { "cf-connecting-ip": clientIp(req) }, visitor.signal);
     const invocation = new Invocation(release.manifest.name, release.id, request, `${pathname}${search}`);
     let waitUntil: Promise<unknown>[] = [];
+    const { kvNamespaces, r2Buckets } = release.manifest;
+    const watchData = onSiteData && (kvNamespaces.length > 0 || r2Buckets.length > 0);
+    const dataBefore = watchData ? siteDataSignature(release.siteDir) : "";
+    const finished = (status: number, duration: number) => {
+      observability.record(invocation, status, duration);
+      if (watchData && siteDataSignature(release.siteDir) !== dataBefore) onSiteData();
+    };
 
     const response = await runInvocation(invocation, async () => {
       const { manifest } = release;
@@ -159,10 +182,10 @@ export function createRouter({ config, state, sites, runtime, handleAdmin, handl
       });
       void Promise.race([Promise.allSettled(waitUntil), limit]).then(() => {
         clearTimeout(timer);
-        observability.record(invocation, status, duration);
+        finished(status, duration);
       });
     } else {
-      observability.record(invocation, status, duration);
+      finished(status, duration);
     }
   }
 

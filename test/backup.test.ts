@@ -598,3 +598,36 @@ test("マニフェストのパスは、相対・正規化済みで、決まっ�
     assert.equal(isSafeManifestPath(bad, "file"), false, String(bad));
   }
 });
+
+test("Worker が KV / R2 に書き込んだときだけバックアップを予約し、続けて書き込んでも先延ばしにしない", async (t) => {
+  const { make } = configs(t);
+  const app = await boot(t, make());
+  await setup(app);
+  let requested = 0;
+  const original = app.backup.requestSoon.bind(app.backup);
+  app.backup.requestSoon = () => {
+    requested++;
+    original();
+  };
+
+  assert.equal((await fetch(`${app.base}/a`)).status, 200);
+  assert.equal(requested, 0, "読むだけなら予約しない");
+  assert.equal((await fetch(`${app.base}/c`, { method: "PUT" })).status, 200);
+  assert.equal(requested, 1, "書き込んだら予約する");
+
+  // 予約は最初の変更から一度だけで、続く変更で待ち直さない
+  let fired = 0;
+  const realBackupNow = app.backup.backupNow.bind(app.backup);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  app.backup.backupNow = async (reason) => {
+    fired++;
+    return realBackupNow(reason);
+  };
+  app.backup.stop();
+  original();
+  t.mock.timers.tick(20_000);
+  original();
+  t.mock.timers.tick(10_000);
+  assert.equal(fired, 1, "書き込みが続いても、最初の変更から 30 秒で一度バックアップする");
+  t.mock.timers.reset();
+});
