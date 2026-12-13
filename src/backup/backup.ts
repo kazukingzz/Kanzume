@@ -734,8 +734,9 @@ export class Backup {
 
   /** 古い世代を消し、どの世代からも参照されないブロブを消す */
   async #prune(names: string[]): Promise<void> {
-    const remove = names.slice(0, Math.max(0, names.length - this.config.keep));
-    const keep = names.slice(remove.length);
+    const kept = new Set(generationsToKeep(names, this.config.keep));
+    const remove = names.filter((n) => !kept.has(n));
+    const keep = names.filter((n) => kept.has(n));
     for (const name of remove) {
       await this.store.delete(`snapshots/${name}/manifest`);
       this.#manifests.delete(name);
@@ -752,6 +753,34 @@ export class Backup {
       blobs.delete(blob);
     }
   }
+}
+
+const RECENT_MS = 60 * 60_000;
+
+/** 世代の名前（snapshotName。同じ時刻のときは末尾に -1 が付く）から作った時刻 */
+function generationTime(name: string): number | null {
+  const m = /^(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d(?:\.\d+)?)Z/.exec(name);
+  if (!m) return null;
+  const t = Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}Z`);
+  return Number.isNaN(t) ? null : t;
+}
+
+/**
+ * 残す世代（names は古い順）。直近 1 時間の世代は新しい順に keep 個まで、それより前は 1 時間に 1 つ（その時間の最後の世代）に
+ * 間引いてから新しい順に keep 個。数だけで消さないのは、サイトごとの短い間隔のバックアップで、数時間前・数日前の世代が
+ * すぐ押し出されないようにするため
+ */
+export function generationsToKeep(names: string[], keep: number, now = Date.now()): string[] {
+  const recent: string[] = [];
+  const hourly = new Map<string, string>();
+  for (const name of names) {
+    const t = generationTime(name);
+    if (t !== null && now - t < RECENT_MS) recent.push(name);
+    else hourly.set(t === null ? name : new Date(t).toISOString().slice(0, 13), name);
+  }
+  const older = [...hourly.values()].sort();
+  const kept = new Set([...recent.slice(-keep), ...older.slice(-keep)]);
+  return names.filter((n) => kept.has(n));
 }
 
 /** 起動時の復元。ネットワークの失敗は数回やり直し、それでもだめなら例外（空のまま起動しないため） */

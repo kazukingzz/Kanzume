@@ -5,7 +5,7 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
-import { Backup, isSafeManifestPath, UnsafeManifestError } from "../src/backup/backup.ts";
+import { Backup, generationsToKeep, isSafeManifestPath, UnsafeManifestError } from "../src/backup/backup.ts";
 import { encrypt, KeyMismatchError, loadDek } from "../src/backup/crypto.ts";
 import { LocalStore, S3Store, signV4 } from "../src/backup/store.ts";
 import { BackupUrlError, parseBackupUrl } from "../src/backup/url.ts";
@@ -630,4 +630,27 @@ test("Worker が KV / R2 に書き込んだときだけバックアップを予�
   t.mock.timers.tick(10_000);
   assert.equal(fired, 1, "書き込みが続いても、最初の変更から 30 秒で一度バックアップする");
   t.mock.timers.reset();
+});
+
+test("世代は、直近 1 時間のものは keep 個まで、それより前は 1 時間に 1 つに間引いて keep 個残す", () => {
+  const now = Date.parse("2026-12-13T12:00:00Z");
+  const at = (iso: string) => new Date(iso).toISOString().replace(/:/g, "-");
+  const names = [
+    at("2026-12-13T08:10:00Z"),
+    at("2026-12-13T09:05:00Z"),
+    at("2026-12-13T09:35:00Z"),
+    at("2026-12-13T09:55:00Z"),
+    at("2026-12-13T10:20:00Z"),
+    at("2026-12-13T10:59:00Z"),
+    at("2026-12-13T11:10:00Z"),
+    at("2026-12-13T11:30:00Z"),
+    `${at("2026-12-13T11:30:00Z")}-1`,
+    at("2026-12-13T11:55:00Z"),
+  ];
+  // 1 時間より前は 08・09・10 時台の最後の 1 つずつ（n0・n3・n5）、直近 1 時間（11 時台）は新しい順に keep 個
+  assert.deepEqual(generationsToKeep(names, 3, now), [names[0], names[3], names[5], names[7], names[8], names[9]]);
+  assert.deepEqual(generationsToKeep(names, 2, now), [names[3], names[5], names[8], names[9]]);
+  // 毎時の定期バックアップだけなら、今までどおり新しい keep 個
+  const hourly = Array.from({ length: 6 }, (_, i) => at(new Date(now - (6 - i) * 60 * 60_000 - 60_000).toISOString()));
+  assert.deepEqual(generationsToKeep(hourly, 4, now), hourly.slice(-4));
 });
