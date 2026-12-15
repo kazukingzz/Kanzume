@@ -32,6 +32,7 @@ const TYPES: Record<string, string> = {
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
   ".png": "image/png",
+  ".webmanifest": "application/manifest+json",
 };
 const CSP = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
 

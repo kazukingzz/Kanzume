@@ -325,6 +325,29 @@ test("管理画面のファイルは web/admin の下だけを返す（モジュ
   }
 });
 
+test("管理画面はホーム画面に追加でき、manifest のアイコンと開く場所が管理画面の中を指す", async (t) => {
+  const { base } = await start(t);
+  const get = (p: string) => fetch(`${base}${p}`);
+  const html = await (await get("/_admin/kanzume/")).text();
+  const href = /<link rel="manifest" href="([^"]+)">/.exec(html)?.[1];
+  assert.ok(href, "index.html が manifest を指していない");
+  const res = await get(href);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-type"), "application/manifest+json");
+  const manifest = await res.json();
+  assert.equal(manifest.display, "standalone");
+  assert.equal(manifest.scope, "/_admin/kanzume/");
+  assert.ok(manifest.start_url.startsWith(manifest.scope));
+  const sizes = new Set<string>();
+  for (const icon of manifest.icons) {
+    const img = await get(icon.src);
+    assert.equal(img.status, 200, icon.src);
+    assert.equal(img.headers.get("content-type"), "image/png");
+    sizes.add(icon.sizes);
+  }
+  assert.ok(sizes.has("192x192") && sizes.has("512x512"), "インストールに要る 192・512 のアイコンがない");
+});
+
 /** 管理画面の API を Cookie 付きで呼ぶ。https を付けると、TLS を終端したプロキシの後ろ（X-Forwarded-Proto: https）として呼ぶ */
 function caller(base: string, cookie: string | null, { https = false } = {}) {
   const origin = https ? base.replace("http:", "https:") : base;
