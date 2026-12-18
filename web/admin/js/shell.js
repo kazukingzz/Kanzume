@@ -11,6 +11,7 @@ import { viewNewSite } from "./views/new-site.js";
 import { viewObservability } from "./views/observability.js";
 import { viewRepoTab } from "./views/repo.js";
 import { viewResources } from "./views/resources.js";
+import { viewSecurity } from "./views/security.js";
 import { viewSettings } from "./views/settings.js";
 import { viewSite } from "./views/site.js";
 import { viewStorage } from "./views/storage.js";
@@ -289,6 +290,7 @@ export function route() {
     database: viewDatabase,
     storage: viewStorage,
     resources: viewResources,
+    security: viewSecurity,
     settings: viewSettings,
     admin: viewAdmin,
     invite: (m) => viewInvite(m, invite),
