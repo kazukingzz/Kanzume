@@ -1,6 +1,6 @@
 /** ログインしている人の情報と個人の設定（パスキー・名前・個人トークン・招待の受け入れ） */
 import { configuredRootHost } from "../../http.ts";
-import { fail, type Route, userOf } from "../context.ts";
+import { audit, fail, type Route, userOf } from "../context.ts";
 import { providerName } from "../passkeys.ts";
 import { normalizeName } from "../state.ts";
 import { ROOT_SITE_MEMBERS } from "./auth.ts";
@@ -65,7 +65,9 @@ export const meRoutes: Route[] = [
     path: "/api/passkeys/:id",
     auth: "user",
     handle: async (ctx) => {
+      const name = ctx.deps.state.credentialsOf(userOf(ctx).id).find((c) => c.id === ctx.params.id)?.name ?? null;
       await ctx.deps.state.removeCredential(ctx.params.id, userOf(ctx).id);
+      audit(ctx, { type: "passkey.remove", target: "管理画面", detail: { name } });
       return { ok: true };
     },
   },
@@ -97,6 +99,7 @@ export const meRoutes: Route[] = [
       const ttl = body.ttl === null || body.ttl === undefined ? null : Number(body.ttl);
       if (ttl !== null && !(ttl > 0 && ttl <= 365 * 86400)) return fail(400, "期限が不正です");
       const { token, info } = await ctx.deps.state.createUserToken(userOf(ctx).id, String(body.name ?? ""), ttl);
+      audit(ctx, { type: "token.create", target: `token:${info.id}`, detail: { name: info.name, expiresAt: info.expiresAt } });
       return { token, id: info.id, name: info.name, createdAt: info.createdAt, expiresAt: info.expiresAt };
     },
   },
@@ -104,7 +107,12 @@ export const meRoutes: Route[] = [
     method: "DELETE",
     path: "/api/tokens/:id",
     auth: "user",
-    handle: async (ctx) => ((await ctx.deps.state.revokeUserToken(userOf(ctx).id, ctx.params.id)) ? { ok: true } : fail(404, "トークンが見つかりません")),
+    handle: async (ctx) => {
+      const name = ctx.deps.state.userTokens(userOf(ctx).id).find((t) => t.id === ctx.params.id)?.name ?? null;
+      if (!(await ctx.deps.state.revokeUserToken(userOf(ctx).id, ctx.params.id))) return fail(404, "トークンが見つかりません");
+      audit(ctx, { type: "token.remove", target: `token:${ctx.params.id}`, detail: { name } });
+      return { ok: true };
+    },
   },
   {
     // ログイン中に招待リンクを開いたとき: 自分をそのサイトのメンバーにする
@@ -118,6 +126,7 @@ export const meRoutes: Route[] = [
       if (state.checkInvite(token)?.site === sites.root && !ctx.isAdmin) return fail(400, ROOT_SITE_MEMBERS);
       const invite = await state.consumeInvite(token, userOf(ctx).id);
       if (!invite) return fail(400, "招待リンクが無効です（使用済み・期限切れ・取り消し済みのいずれか）");
+      audit(ctx, { type: "invite.use", target: `site:${invite.site}` });
       return { site: invite.site };
     },
   },

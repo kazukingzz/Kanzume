@@ -2,7 +2,7 @@
 import { siteOrigin } from "../../http.ts";
 import { normalizeSiteName, SITE_BACKUP_MAX_MINUTES, SITE_BACKUP_MIN_MINUTES, type SettingsPatch } from "../../sites.ts";
 import { PROJECT_NAME } from "../../store.ts";
-import { ADMIN_PATH, type Ctx, fail, forbidden, isRecord, type Route, userOf } from "../context.ts";
+import { ADMIN_PATH, audit, type Ctx, fail, forbidden, isRecord, type Route, userOf } from "../context.ts";
 import { INVITE_TTL_MS } from "../state.ts";
 import { ROOT_SITE_MEMBERS } from "./auth.ts";
 import { removeSitePasskeysOf } from "./site-access.ts";
@@ -15,6 +15,14 @@ export function envPatch(body: Record<string, unknown>): SettingsPatch {
   if (isRecord(body.vars)) patch.vars = Object.fromEntries(Object.entries(body.vars).map(([k, v]) => [k, String(v ?? "")]));
   if (isRecord(body.secrets)) patch.secrets = Object.fromEntries(Object.entries(body.secrets).map(([k, v]) => [k, v === null ? null : String(v)]));
   return patch;
+}
+
+/** 値まで残すと監査ログからシークレットが漏れるので、変えたキーだけを残す */
+export function auditSecrets(ctx: Ctx, site: string, patch: SettingsPatch): void {
+  const keys = Object.keys(patch.secrets ?? {});
+  if (!keys.length) return;
+  const removed = keys.filter((k) => patch.secrets?.[k] === null);
+  audit(ctx, { type: "site.secrets", target: `site:${site}`, detail: { set: keys.filter((k) => !removed.includes(k)), removed } });
 }
 
 /** サイトを追加する画面で使う: その名前のサイトがあるか、サブドメインがほかのサイトに使われていないか */
@@ -183,6 +191,7 @@ export const siteRoutes: Route[] = [
       const patch = envPatch(body);
       if ("subdomain" in body) patch.subdomain = body.subdomain === null ? null : String(body.subdomain ?? "");
       await sites.updateSettings(name, patch);
+      auditSecrets(ctx, name, patch);
       // 次のリクエストから新しい値で Worker を読み込み直す
       runtime.evict(store.siteDir);
       return { ok: true, subdomain: sites.subdomain(name), ...siteUrls(ctx, name) };
@@ -225,6 +234,7 @@ export const siteRoutes: Route[] = [
       const { name } = ctx.site;
       if (sites.root === name) return fail(400, ROOT_SITE_MEMBERS);
       const { token, invite } = await state.createInvite(name, userOf(ctx).id);
+      audit(ctx, { type: "invite.create", target: `site:${name}`, detail: { id: invite.id, expiresAt: invite.expiresAt } });
       return { id: invite.id, expiresAt: invite.expiresAt, ttlDays: INVITE_TTL_MS / 86_400_000, url: `${ctx.origin}${ADMIN_PATH}/#/invite/${token}` };
     },
   },

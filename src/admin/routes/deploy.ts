@@ -9,8 +9,8 @@ import { mib, tooLarge } from "../../errors.ts";
 import type { PendingCommit } from "../../git/repos.ts";
 import { readBody } from "../../http.ts";
 import { normalizeSiteName, siteNotFound, type SiteSettings } from "../../sites.ts";
-import { type Ctx, fail, forbidden, reply, type Route, str, userOf } from "../context.ts";
-import { envPatch } from "./sites.ts";
+import { audit, type Ctx, fail, forbidden, reply, type Route, str, userOf } from "../context.ts";
+import { auditSecrets, envPatch } from "./sites.ts";
 
 const githubOptions = (ctx: Ctx) => ({ maxBytes: ctx.deps.config.maxUploadBytes, ...ctx.deps.github });
 
@@ -59,6 +59,8 @@ async function deployGitHub(ctx: Ctx) {
           await rollback();
           return fail(400, result.error);
         }
+        auditSecrets(ctx, siteName, patch);
+        audit(ctx, { type: "deploy", target: `site:${siteName}`, detail: { via: "GitHub", url, release: result.release.id } });
         return { site: siteName, release: result.release.id, url: sites.urls(ctx.siteRoot, siteName).url };
       } catch (err) {
         await rollback().catch(() => {});
@@ -135,6 +137,7 @@ async function upload(ctx: Ctx) {
         await discard();
         return fail(400, result.error);
       }
+      audit(ctx, { type: "deploy", target: `site:${name}`, detail: { via: "upload", files: count, release: result.release.id } });
       if (commit) {
         // 公開はもう済んでいるので、リポジトリへの取り込みに失敗しても警告にとどめる
         const moved = await repos.updateBranch(commit).catch((err) => {

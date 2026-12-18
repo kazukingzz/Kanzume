@@ -1,5 +1,5 @@
 /** メンバーの管理（管理者） */
-import { fail, type Route, userOf } from "../context.ts";
+import { audit, fail, type Route, userOf } from "../context.ts";
 import { ROOT_SITE_MEMBERS } from "./auth.ts";
 import { removeSitePasskeysOf } from "./site-access.ts";
 
@@ -72,7 +72,9 @@ export const userRoutes: Route[] = [
     handle: async (ctx) => {
       if (ctx.params.id === userOf(ctx).id) return fail(400, "自分は削除できません");
       const { state, sites } = ctx.deps;
+      const target = state.user(ctx.params.id);
       await state.removeUser(ctx.params.id);
+      audit(ctx, { type: "user.remove", target: `user:${target?.name ?? ctx.params.id}`, detail: { id: ctx.params.id, role: target?.role } });
       await removeSitePasskeysOf(
         sites,
         ctx.params.id,

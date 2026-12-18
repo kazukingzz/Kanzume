@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { newSiteAccessSecret, siteRpId, usableOn } from "../../site-auth.ts";
 import type { Sites } from "../../sites.ts";
-import { type Ctx, fail, type Route, userOf } from "../context.ts";
+import { audit, type Ctx, fail, type Route, userOf } from "../context.ts";
 import { describeDevice, discoverableOf, providerName } from "../passkeys.ts";
 
 const webauthn = () => import("@simplewebauthn/server");
@@ -42,7 +42,9 @@ export const siteAccessRoutes: Route[] = [
     handle: async (ctx) => {
       const { paths } = await ctx.body();
       if (!Array.isArray(paths)) fail(400, "paths はパスの配列にしてください");
+      const before = ctx.deps.sites.settings(ctx.site.name).loginExceptions ?? [];
       const settings = await ctx.deps.sites.updateSettings(ctx.site.name, { loginExceptions: paths as string[] });
+      audit(ctx, { type: "site.login_exceptions", target: `site:${ctx.site.name}`, detail: { before, after: settings.loginExceptions ?? [] } });
       return { paths: settings.loginExceptions ?? [] };
     },
   },
@@ -128,6 +130,7 @@ export const siteAccessRoutes: Route[] = [
         return { secret: current?.secret ?? newSiteAccessSecret(), passkeys: [...(current?.passkeys ?? []), passkey] };
       });
       if (duplicate) return fail(400, "このパスキーはすでに登録されています");
+      audit(ctx, { type: "site_passkey.add", target: `site:${name}`, detail: { name: passkey.name } });
       return { ok: true };
     },
   },
@@ -145,6 +148,7 @@ export const siteAccessRoutes: Route[] = [
         const passkeys = (current?.passkeys ?? []).filter((p) => p.id !== ctx.params.id);
         return current && passkeys.length ? { ...current, passkeys } : undefined;
       });
+      audit(ctx, { type: "site_passkey.remove", target: `site:${name}`, detail: { name: access.passkeys.find((p) => p.id === ctx.params.id)?.name ?? null } });
       return { ok: true };
     },
   },

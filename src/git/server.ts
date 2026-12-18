@@ -18,6 +18,7 @@ import type { Sites } from "../sites.ts";
 import type { Repos } from "./repos.ts";
 import { hookScripts } from "../install.ts";
 import { HOOKS_DIR } from "../layout.ts";
+import { requestInfo, type SecurityLog } from "../security/audit.ts";
 
 export const GIT_PATH = "/_git";
 export const HOOK_PATH = "/_api/git/hook";
@@ -31,6 +32,7 @@ interface Deps {
   repos: Repos;
   sites: Sites;
   deployer: Deployer;
+  security: SecurityLog;
 }
 
 /** sh の単一引用符で囲む（パスに " $ ` \ があっても展開させない） */
@@ -63,14 +65,14 @@ function gitConfigEnv(entries: [string, string][]): Record<string, string> {
   return env;
 }
 
-export function createGitHandler({ config, state, repos, sites, deployer }: Deps, hooksDir: string) {
+export function createGitHandler({ config, state, repos, sites, deployer, security }: Deps, hooksDir: string) {
   // フックから Kanzume に戻ってくるときの合言葉。起動のたびに変わる
   const hookSecret = randomBytes(24).toString("base64url");
   /**
    * 受け付け中の push（フックに渡す ID → push したトークンの guard）。フックは git が起動するのでトークンを知らない。
    * デプロイの直前にも、push したときの権限が残っているかを確かめるために使う
    */
-  const pushes = new Map<string, DeployGuard>();
+  const pushes = new Map<string, { guard: DeployGuard; user: { id: string; name: string } | null; ip: string; userAgent: string }>();
 
   async function handleGit(req: IncomingMessage, res: ServerResponse, pathname: string, search: string): Promise<void> {
     const m = /^\/_git\/([a-z0-9-]+)\.git(\/.*)$/.exec(pathname);
@@ -92,6 +94,17 @@ export function createGitHandler({ config, state, repos, sites, deployer }: Deps
       res.writeHead(401, { "www-authenticate": 'Basic realm="Kanzume"', "content-type": "text/plain; charset=utf-8" });
       res.end("トークンが必要です（パスワードに、管理画面の「設定 > トークン」で発行した個人トークンを入力してください）\n");
       return;
+    }
+    const found = state.findUserToken(token);
+    const client = requestInfo(req);
+    if (found) {
+      security.record({
+        type: "token.use",
+        user: found.user,
+        ...client,
+        target: `token:${found.info.id}`,
+        detail: { via: "git", site: name, token: found.info.name },
+      });
     }
     if (!(await repos.exists(name))) return sendText(res, 404, "リポジトリが見つかりません\n");
     // フックが走るのは push の本体（info/refs ではない git-receive-pack）だけ
@@ -140,7 +153,8 @@ export function createGitHandler({ config, state, repos, sites, deployer }: Deps
     }
     const { stdin, stdout, stderr } = child;
     if (pushId) {
-      pushes.set(pushId, tokenGuard(state, sites, token, name));
+      pushes.set(pushId, { guard: tokenGuard(state, sites, token, name), user: found?.user ?? null, ...client });
+      security.record({ type: "git.push", user: found?.user ?? null, ...client, target: `site:${name}` });
       // フック（post-receive）は git http-backend の中で走り、デプロイが終わるまで git は終わらない
       child.on("close", () => pushes.delete(pushId));
     }
@@ -227,7 +241,8 @@ export function createGitHandler({ config, state, repos, sites, deployer }: Deps
     if (!body) return sendText(res, 400, "Bad Request");
     const name = String(body.repo ?? "");
     if (!(await repos.exists(name))) return sendText(res, 404, "Not Found");
-    const guard = pushes.get(String(body.push ?? ""));
+    const push = pushes.get(String(body.push ?? ""));
+    const guard = push?.guard;
 
     res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
     const say = (line: string) => res.write(`${line}\n`);
@@ -276,6 +291,14 @@ export function createGitHandler({ config, state, repos, sites, deployer }: Deps
               guard,
             });
             if (result.ok) {
+              security.record({
+                type: "deploy",
+                user: push?.user ?? null,
+                ip: push?.ip,
+                userAgent: push?.userAgent,
+                target: `site:${name}`,
+                detail: { via: "git push", release: result.release.id, sha: head.sha },
+              });
               let url = "";
               try {
                 url = sites.urls(String(body.origin || rootOrigin(req, config.origin, state.domain)), name).url;
