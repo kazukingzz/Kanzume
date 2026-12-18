@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>セキュリティ — Kanzume ドキュメント</title>
+<meta name="description" content="Kanzume のドキュメント: セキュリティ">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="logo" href="/"><img src="/logo.svg" alt="" width="24" height="24"><span>Kanzume</span></a>
+    <nav class="nav-links">
+      <a href="/docs/">ドキュメント</a>
+      <a class="button small" href="https://github.com/kazukingzz/Kanzume" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div class="wrap docs">
+  <nav class="docs-toc" aria-label="ドキュメントの目次">
+    <a href="/docs/">はじめに</a>
+    <a href="/docs/setup">立てる</a>
+    <a href="/docs/sites">サイト</a>
+    <a href="/docs/deploy">デプロイ</a>
+    <a href="/docs/members">メンバーと権限</a>
+    <a href="/docs/data">データベースとストレージ</a>
+    <a href="/docs/backup">バックアップと復元</a>
+    <a href="/docs/observability">可観測性とリソース</a>
+    <a href="/docs/security" aria-current="page">セキュリティ</a>
+    <a href="/docs/reference">リファレンス</a>
+  </nav>
+  <main class="docs-body">
+    <h1>セキュリティ</h1>
+<p>Kanzume は、ログインや権限にかかわる操作を監査ログに残し、決まったルールに当てはまるものを「検知」として Webhook に通知します。管理画面の「セキュリティ」（管理者だけ）で一覧を見られます。止める仕組み（ブロック・レート制限）はなく、気づくためのものです。</p>
+<h2 id="audit">監査ログ</h2>
+<p>日時・種類・ユーザー・IP・User-Agent・対象を記録します。記録するのは次の操作です。</p>
+<ul>
+<li>管理画面のログインの成功と失敗</li>
+<li>パスキーの追加と削除（管理画面のパスキーと、サイトのログイン用のパスキー）</li>
+<li>招待リンクの発行と使用、ユーザーの追加と削除</li>
+<li>個人トークンの発行と削除、トークンでのアクセス（git・GitHub Actions。同じトークン・IP からの続けてのアクセスは 10 分に 1 件にまとめます）</li>
+<li>セットアップトークンの不一致</li>
+<li>Git push とデプロイ</li>
+<li>サイトのログイン例外パスの変更、シークレットの変更（値は残さず、変えたキーだけ）</li>
+</ul>
+<p>直近 90 日・最大 10,000 件まで残し、古いものから消します。監査ログはデプロイの履歴と同じ <code>meta.sqlite</code> に入るので、<a href="/docs/backup">バックアップ</a> にも含まれます。IP は、手前のプロキシ（Railway・Docker など内側のアドレス）から届いたときだけ <code>X-Forwarded-For</code> を使い、それ以外は接続元のアドレスにします。</p>
+<h2 id="rules">検知するもの</h2>
+<table>
+<tr><th>未知の場所からのログイン</th><td>そのユーザーが管理画面にログインしたことのない IP、または端末（OS とブラウザの組み合わせ。ブラウザの版は見ません）からのログイン。パスキーを登録したときのログインが最初の基準になります</td></tr>
+<tr><th>未知の IP からのトークン利用</th><td>そのトークンが使われたことのない IP からの利用（初めて使ったときも含みます）。GitHub Actions のランナーは実行のたびに IP が変わるので、Actions で使うトークンでは毎回検知されます</td></tr>
+<tr><th>権限が増える操作</th><td>パスキーの追加（管理画面・サイト）、ユーザーの追加、招待リンクの発行、トークンの発行、サイトのログイン例外パスの変更</td></tr>
+<tr><th>失敗の連続</th><td>同じ IP からの、ログインの失敗とセットアップトークンの不一致が 10 分で 5 回以上</td></tr>
+</table>
+<h2 id="webhook">通知（Webhook）</h2>
+<p>環境変数 <code>KANZUME_ALERT_WEBHOOK_URL</code> に URL を設定すると、検知したイベントを JSON で POST します。未設定なら通知しません（記録と検知は行い、管理画面で見られます）。送れなくても、ログインやデプロイなどの処理は止まりません。</p>
+<pre><code>{
+  "title": "Kanzume: 未知の IP から管理画面にログインしました",
+  "text": "[Kanzume] 未知の IP から管理画面にログインしました\n日時: …\nユーザー: …\nIP: …",
+  "content": "（text と同じ）",
+  "events": [{ "ts": "…", "type": "admin.login.success", "user": "…", "ip": "…", "target": null }]
+}</code></pre>
+<p>同じ種類の通知は 10 分ごとにまとめます。最初の 1 件はすぐに送り、その 10 分の間に続いたものは、終わりに件数と新しい 5 件を 1 通にして送ります（失敗の連続は IP ごとにまとめます）。</p>
+<table>
+<tr><th>Slack</th><td>Incoming Webhook の URL をそのまま設定します（<code>text</code> を表示します）</td></tr>
+<tr><th>Discord</th><td>チャンネルの Webhook の URL をそのまま設定します（<code>content</code> を表示します）</td></tr>
+<tr><th>ntfy</th><td>トピックの URL にテンプレートを付けます: <code>https://ntfy.sh/&lt;トピック&gt;?tpl=yes&amp;t=%7B%7B.title%7D%7D&amp;m=%7B%7B.text%7D%7D</code></td></tr>
+</table>
+<p>URL には Webhook の秘密が入るので、ログやエラーには出しません。</p>
+    <nav class="docs-pager"><a href="/docs/observability">← 可観測性とリソース</a><a href="/docs/reference">リファレンス →</a></nav>
+  </main>
+  </main>
+</div>
+<footer class="footer">
+  <div class="wrap">Kanzume — Workers + KV + R2 だけの小さなホスティング</div>
+</footer>
+</body>
+</html>
