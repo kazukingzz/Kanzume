@@ -367,11 +367,17 @@ export class AdminState {
 
   /** 個人トークンの持ち主（期限切れ・消されたユーザーなら null） */
   tokenUser(token: string): User | null {
+    return this.findUserToken(token)?.user ?? null;
+  }
+
+  /** 個人トークンとその持ち主（監査ログに、どのトークンが使われたかを残すため） */
+  findUserToken(token: string): { user: User; info: UserToken } | null {
     if (!token) return null;
     const hash = createHash("sha256").update(token).digest("hex");
     const now = Date.now();
     const found = (this.#state.userTokens ?? []).find((t) => safeEqual(t.hash, hash) && (!t.expiresAt || Date.parse(t.expiresAt) > now));
-    return this.user(found?.userId) ?? null;
+    const user = this.user(found?.userId);
+    return found && user ? { user, info: found } : null;
   }
 
   /**

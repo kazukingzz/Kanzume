@@ -25,6 +25,8 @@ import { Backup, restoreOnBoot } from "./backup/backup.ts";
 import { BackupUrlError } from "./backup/url.ts";
 import { BUILD_DIR, PRIVATE_DIRS, PRIVATE_FILES, sitesDir } from "./layout.ts";
 import { ServerLog } from "./observability/server-log.ts";
+import { SecurityLog } from "./security/audit.ts";
+import { AlertNotifier } from "./security/notify.ts";
 
 /** 本体が作るファイルを、ほかのユーザー（Worker の子プロセス）から見えないようにする（umask 007）。復元より前に呼ぶ */
 function applyUmask(config: Config): void {
@@ -75,7 +77,10 @@ function reservedLabels(config: Config, state: AdminState): Set<string> {
   return labels;
 }
 
-export async function createServer(config: Config, options: { github?: Partial<GitHubOptions>; backup?: Backup | null } = {}) {
+export async function createServer(
+  config: Config,
+  options: { github?: Partial<GitHubOptions>; backup?: Backup | null; alertFetch?: typeof fetch; alertWindowMs?: number } = {},
+) {
   applyUmask(config);
   setTrustProxy(config.trustProxy);
   const state = new AdminState(config.dataDir);
@@ -98,6 +103,7 @@ export async function createServer(config: Config, options: { github?: Partial<G
   const eventsDb = openEventsDb(config.dataDir, metaDb);
   const observability = new Observability(eventsDb, config.logRetentionHours);
   const resources = new ResourceMonitor();
+  const security = new SecurityLog(metaDb, new AlertNotifier(config.alertWebhookUrl, { fetch: options.alertFetch, windowMs: options.alertWindowMs }));
 
   const deployer = new Deployer(sites, runtime, history);
   // 前回の起動で残ったビルドの作業ディレクトリ（途中で止まったデプロイ）は消す
@@ -117,7 +123,7 @@ export async function createServer(config: Config, options: { github?: Partial<G
       console.error(`[kanzume] リポジトリ ${name} のサイトを作れません: ${(err as Error)?.message ?? err}`);
     }
   }
-  const { handleGit, handleHook } = createGitHandler({ config, state, repos, sites, deployer }, await installHooks(config.dataDir));
+  const { handleGit, handleHook } = createGitHandler({ config, state, repos, sites, deployer, security }, await installHooks(config.dataDir));
   const backup = options.backup ?? null;
   if (backup) {
     backup.attachMetaDb(metaDb);
@@ -125,7 +131,7 @@ export async function createServer(config: Config, options: { github?: Partial<G
     state.onChange = sites.onChange = repos.onChange = deployer.onChange = soon;
     backup.start();
   }
-  const deps = { config, state, sites, repos, runtime, history, observability, resources, deployer, backup, github: options.github };
+  const deps = { config, state, sites, repos, runtime, history, observability, resources, deployer, backup, security, github: options.github };
   const { handleDeploy, handleReport } = createDeployHandler(deps);
   const handle = createRouter({
     ...deps,
@@ -165,11 +171,12 @@ export async function createServer(config: Config, options: { github?: Partial<G
     runtime.close();
     observability.close();
     resources.close();
+    security.close();
     metaDb.close();
     eventsDb.close();
     closeAllSiteDbs();
   });
-  return { server, sites, repos, state, runtime, history, observability, resources, deployer, backup };
+  return { server, sites, repos, state, runtime, history, observability, resources, deployer, backup, security };
 }
 
 /**

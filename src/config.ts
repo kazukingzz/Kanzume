@@ -29,6 +29,8 @@ export interface Config {
   trustProxy: TrustProxy;
   /** KANZUME_EGRESS_FIREWALL。Worker の子プロセスの出口を iptables でも制限するか（runtime/firewall.ts。off で入れない） */
   egressFirewall: boolean;
+  /** KANZUME_ALERT_WEBHOOK_URL。未設定なら null（セキュリティの通知を送らない） */
+  alertWebhookUrl: string | null;
 }
 
 function trustProxyOf(raw: string | undefined): TrustProxy {
@@ -44,6 +46,20 @@ function egressFirewallOf(raw: string | undefined): boolean {
   if (v === "" || v === "auto" || v === "on") return true;
   if (v === "off" || v === "false" || v === "never") return false;
   throw new EnvError(`KANZUME_EGRESS_FIREWALL は auto か off にしてください（${raw}）`);
+}
+
+function alertWebhookUrlOf(raw: string | undefined): string | null {
+  const v = (raw ?? "").trim();
+  if (!v) return null;
+  let url: URL;
+  try {
+    url = new URL(v);
+  } catch {
+    // 値に Webhook の秘密が入っているので、エラーに含めない
+    throw new EnvError("KANZUME_ALERT_WEBHOOK_URL は http:// か https:// の URL にしてください");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new EnvError("KANZUME_ALERT_WEBHOOK_URL は http:// か https:// の URL にしてください");
+  return v;
 }
 
 /** 環境変数の値が使えないとき（起動を止める） */
@@ -86,5 +102,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     isolation: env.KANZUME_ISOLATION === "inline" ? "inline" : "process",
     trustProxy: trustProxyOf(env.KANZUME_TRUST_PROXY),
     egressFirewall: egressFirewallOf(env.KANZUME_EGRESS_FIREWALL),
+    alertWebhookUrl: alertWebhookUrlOf(env.KANZUME_ALERT_WEBHOOK_URL),
   };
 }
