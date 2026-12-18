@@ -83,6 +83,17 @@ test("記録は件数と期間の上限を超えた古いものから消える",
   );
 });
 
+test("ログイン失敗を大量に送っても、ほかの記録は押し出されない", (t) => {
+  const log = memoryLog(t, { maxEvents: 3, maxFailures: 2 });
+  log.record({ type: "token.create", user: admin, target: "token:a" });
+  for (let i = 0; i < 10; i++) log.record({ type: "admin.login.failure", ip: `203.0.113.${i}` });
+  log.prune();
+  assert.deepEqual(
+    log.list().map((e) => e.type),
+    ["admin.login.failure", "admin.login.failure", "token.create"],
+  );
+});
+
 test("そのユーザーにとって未知の IP・端末からの管理画面ログインを検知する（パスキー登録時のログインは基準になる）", (t) => {
   const log = memoryLog(t);
   const login = (ip: string, ua: string, via?: string) =>
@@ -164,6 +175,21 @@ test("通知は Slack・Discord・ntfy で読める JSON で送り、同じ種�
   assert.match(String(sent[2].body.title), /ほか 2 件/);
   assert.match(String(sent[2].body.text), /token:b/);
   assert.match(String(sent[2].body.text), /token:c/);
+});
+
+test("通知の本文では、名前や User-Agent に書かれたメンションやリンクの記法が効かない", async (t) => {
+  const { sent, fn } = fakeFetch();
+  const notifier = new AlertNotifier("https://hooks.example/x", { fetch: fn });
+  t.after(() => notifier.close());
+  memoryLog(t, {}, notifier).record({
+    type: "token.create",
+    user: { id: "u", name: "@everyone <!channel> <@123>" },
+    userAgent: "[x](https://evil.example) `y`",
+  });
+  await notifier.idle();
+  const text = String(sent[0].body.text);
+  assert.doesNotMatch(text, /@everyone|<!channel>|<@123>|\]\(|`/);
+  assert.deepEqual(sent[0].body.allowed_mentions, { parse: [] });
 });
 
 test("Webhook の URL が未設定なら通知しない。送信に失敗しても記録は止まらない", async (t) => {

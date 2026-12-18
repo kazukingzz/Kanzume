@@ -53,6 +53,7 @@ export interface SecurityEvent {
 
 export interface SecurityLogOptions {
   maxEvents?: number;
+  maxFailures?: number;
   maxAgeMs?: number;
   burstWindowMs?: number;
   burstThreshold?: number;
@@ -123,6 +124,7 @@ function toEvent(row: Row): SecurityEvent {
 export class SecurityLog {
   readonly notifier: AlertNotifier;
   readonly maxEvents: number;
+  readonly maxFailures: number;
   readonly maxAgeMs: number;
   readonly burstWindowMs: number;
   readonly burstThreshold: number;
@@ -137,6 +139,7 @@ export class SecurityLog {
     this.#db = db;
     this.notifier = notifier;
     this.maxEvents = options.maxEvents ?? 10_000;
+    this.maxFailures = options.maxFailures ?? 2_000;
     this.maxAgeMs = options.maxAgeMs ?? 90 * 86_400_000;
     this.burstWindowMs = options.burstWindowMs ?? 10 * 60_000;
     this.burstThreshold = options.burstThreshold ?? 5;
@@ -258,10 +261,19 @@ export class SecurityLog {
     return (this.#db.prepare(sql).all(...params, limit) as Row[]).map(toEvent);
   }
 
+  /**
+   * ログインの失敗とセットアップトークンの不一致は、ログインしていない誰でも増やせる。件数の上限を共有すると、
+   * 失敗を大量に送るだけでほかの記録を押し出して消せるので、別々に数える
+   */
   prune(): void {
     this.#db.prepare("DELETE FROM security_events WHERE ts < ?").run(this.#now() - this.maxAgeMs);
-    const row = this.#db.prepare("SELECT MAX(id) AS max FROM security_events").get() as { max: number | null };
-    if (row.max !== null) this.#db.prepare("DELETE FROM security_events WHERE id <= ?").run(row.max - this.maxEvents);
+    const types = BURST_TYPES.map(() => "?").join(", ");
+    const keepNewest = (filter: string, keep: number) =>
+      this.#db
+        .prepare(`DELETE FROM security_events WHERE ${filter} AND id <= (SELECT id FROM security_events WHERE ${filter} ORDER BY id DESC LIMIT 1 OFFSET ?)`)
+        .run(...BURST_TYPES, ...BURST_TYPES, keep);
+    keepNewest(`type IN (${types})`, this.maxFailures);
+    keepNewest(`type NOT IN (${types})`, this.maxEvents);
   }
 
   close(): void {

@@ -18,14 +18,21 @@ const MAX_LISTED = 5;
 
 const fmtJst = (ts: number) => `${new Date(ts).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })} JST`;
 
+/**
+ * 名前・User-Agent などは訪問者やメンバーが決められるので、Slack / Discord のメンション（@everyone・<!channel>・<@id>）や
+ * リンク・コードの記法として効かないよう、全角の似た文字に置き換える（エスケープは Slack と Discord で書き方が違い、両方では効かないため）
+ */
+const neutral = (s: string) =>
+  s.replace(/[@<>`[\]*_~|]/g, (c) => ({ "@": "＠", "<": "‹", ">": "›", "`": "'", "[": "［", "]": "］", "*": "＊", _: "＿", "~": "～", "|": "｜" })[c] ?? c);
+
 export function describeEvent(e: SecurityEvent): string {
   return [
     `日時: ${fmtJst(e.ts)}`,
     `種類: ${e.label}`,
-    e.userName ? `ユーザー: ${e.userName}` : null,
-    e.ip ? `IP: ${e.ip}` : null,
-    e.device ? `端末: ${e.device}` : null,
-    e.target ? `対象: ${e.target}` : null,
+    e.userName ? `ユーザー: ${neutral(e.userName)}` : null,
+    e.ip ? `IP: ${neutral(e.ip)}` : null,
+    e.device ? `端末: ${neutral(e.device)}` : null,
+    e.target ? `対象: ${neutral(e.target)}` : null,
   ]
     .filter(Boolean)
     .join("\n");
@@ -80,6 +87,7 @@ export class AlertNotifier {
       title: `Kanzume: ${title}`,
       text,
       content: text,
+      allowed_mentions: { parse: [] },
       events: events.slice(-MAX_LISTED).map((e) => ({ ts: new Date(e.ts).toISOString(), type: e.type, user: e.userName, ip: e.ip, target: e.target })),
     };
     const run = (async () => {
