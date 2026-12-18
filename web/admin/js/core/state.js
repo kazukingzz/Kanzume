@@ -11,13 +11,13 @@ export const SITE_TABS = {
   site: "サイト設定",
 };
 
-export const GLOBAL_TABS = { new: "サイトを追加", resources: "リソース", settings: "設定", admin: "管理者設定" };
+export const GLOBAL_TABS = { new: "サイトを追加", resources: "リソース", security: "セキュリティ", settings: "設定", admin: "管理者設定" };
 
 // まだデプロイしていないサイトでは出さないタブ
 export const DEPLOYED_TABS = new Set(["code", "observability"]);
 
 // 管理者だけのタブ（メンバーには出さない）
-export const ADMIN_TABS = new Set(["new", "resources", "admin"]);
+export const ADMIN_TABS = new Set(["new", "resources", "security", "admin"]);
 
 export const isAdmin = () => state.overview?.me?.role === "admin";
 
@@ -34,6 +34,7 @@ export const state = {
   gen: 0,
   obs: { view: "overview", range: "24h", result: "", kind: "", q: "", live: false },
   code: { group: null, path: null },
+  security: { alerts: "" },
   // リポジトリごとに、最後に見ていたブランチ
   repoRefs: {},
 };

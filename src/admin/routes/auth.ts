@@ -1,6 +1,7 @@
 /** ログイン（パスキーの登録・サインイン）・ログアウト・招待リンクの確認 */
 import { randomBytes } from "node:crypto";
-import { ADMIN_PATH, type Ctx, fail, reply, type Route } from "../context.ts";
+import { UserFacingError } from "../../errors.ts";
+import { ADMIN_PATH, audit, type Ctx, fail, reply, type Route } from "../context.ts";
 import { allowCredentialsFor, describeDevice, discoverableOf, providerName } from "../passkeys.ts";
 import { type ChallengePurpose, SESSION_COOKIE, SESSION_COOKIE_MAX_AGE, sessionCookieName } from "../session.ts";
 import { normalizeName, safeEqual, type User } from "../state.ts";
@@ -45,7 +46,9 @@ function allowedToRegister(ctx: Ctx, user: User | null, body: Record<string, unk
   const { state, config, sites } = ctx.deps;
   if (user) return { kind: "self", userId: user.id };
   if (state.credentials.length === 0) {
-    return safeEqual(String(body.setupToken ?? ""), config.setupToken) ? { kind: "setup" } : fail(403, "セットアップトークンが違います");
+    if (safeEqual(String(body.setupToken ?? ""), config.setupToken)) return { kind: "setup" };
+    audit(ctx, { type: "setup_token.mismatch", user: null });
+    return fail(403, "セットアップトークンが違います");
   }
   if (typeof body.inviteToken === "string" && body.inviteToken) {
     const invite = state.checkInvite(body.inviteToken);
@@ -147,9 +150,12 @@ export const authRoutes: Route[] = [
       if (allowed.kind === "self") owner = allowed.userId;
       else if (allowed.kind === "setup") owner = state.setupUserId;
       else {
+        const site = state.checkInvite(allowed.token)?.site;
         const member = await state.redeemInviteAsNewUser(allowed.token, String(body.name ?? ""));
         if (!member) return fail(403, INVALID_INVITE);
         owner = member.id;
+        audit(ctx, { type: "invite.use", user: member, target: `site:${site}` });
+        audit(ctx, { type: "user.add", user: member, target: `user:${member.name}`, detail: { role: member.role, via: "invite", site } });
       }
       await state.addCredential({
         userId: owner,
@@ -163,8 +169,11 @@ export const authRoutes: Route[] = [
         device,
         discoverable: discoverableOf(body.response),
       });
+      const ownerUser = state.user(owner) ?? null;
+      audit(ctx, { type: "passkey.add", user: ownerUser, target: "管理画面", detail: { via: allowed.kind, device } });
       // ログイン中に足したパスキーは、セッションをそのまま使う
       if (allowed.kind === "self") return { ok: true };
+      audit(ctx, { type: "admin.login.success", user: ownerUser, detail: { via: "register" } });
       return login(ctx, owner);
     },
   },
@@ -188,29 +197,12 @@ export const authRoutes: Route[] = [
     path: "/api/login/verify",
     auth: "public",
     handle: async (ctx) => {
-      const { state } = ctx.deps;
-      const body = await ctx.body(256 * 1024);
-      const response = body.response as { id?: string } | undefined;
-      const stored = state.credentials.find((c) => c.id === response?.id);
-      if (!stored) return fail(400, "登録されていないパスキーです");
-      const result = await verify(ctx, "login", async (expectedChallenge) =>
-        (await webauthn()).verifyAuthenticationResponse({
-          response: response as never,
-          expectedChallenge,
-          expectedOrigin: ctx.origin,
-          expectedRPID: ctx.rpID,
-          credential: {
-            id: stored.id,
-            publicKey: Buffer.from(stored.publicKey, "base64url"),
-            counter: stored.counter,
-            transports: stored.transports,
-          },
-          requireUserVerification: false,
-        }),
-      );
-      if (!stored.userId || !state.user(stored.userId)) return fail(400, "このパスキーのユーザーは削除されています");
-      await state.updateCounter(stored.id, stored.userId, result.authenticationInfo.newCounter);
-      return login(ctx, stored.userId);
+      try {
+        return await loginVerify(ctx);
+      } catch (err) {
+        if (err instanceof UserFacingError) audit(ctx, { type: "admin.login.failure", user: null, detail: { reason: err.message } });
+        throw err;
+      }
     },
   },
   {
@@ -238,3 +230,31 @@ export const authRoutes: Route[] = [
     },
   },
 ];
+
+async function loginVerify(ctx: Ctx) {
+  const { state } = ctx.deps;
+  const body = await ctx.body(256 * 1024);
+  const response = body.response as { id?: string } | undefined;
+  const stored = state.credentials.find((c) => c.id === response?.id);
+  if (!stored) return fail(400, "登録されていないパスキーです");
+  const result = await verify(ctx, "login", async (expectedChallenge) =>
+    (await webauthn()).verifyAuthenticationResponse({
+      response: response as never,
+      expectedChallenge,
+      expectedOrigin: ctx.origin,
+      expectedRPID: ctx.rpID,
+      credential: {
+        id: stored.id,
+        publicKey: Buffer.from(stored.publicKey, "base64url"),
+        counter: stored.counter,
+        transports: stored.transports,
+      },
+      requireUserVerification: false,
+    }),
+  );
+  const user = stored.userId ? state.user(stored.userId) : null;
+  if (!stored.userId || !user) return fail(400, "このパスキーのユーザーは削除されています");
+  await state.updateCounter(stored.id, stored.userId, result.authenticationInfo.newCounter);
+  audit(ctx, { type: "admin.login.success", user });
+  return login(ctx, stored.userId);
+}

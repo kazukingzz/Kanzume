@@ -14,6 +14,7 @@ import { readBody } from "../http.ts";
 import type { Observability } from "../observability/events.ts";
 import type { ResourceMonitor } from "../observability/resources.ts";
 import type { Runtime } from "../runtime/runtime.ts";
+import { requestInfo, type SecurityEventInput, type SecurityLog } from "../security/audit.ts";
 import type { Sites } from "../sites.ts";
 import type { Release, Store } from "../store.ts";
 import type { Challenges } from "./session.ts";
@@ -32,6 +33,7 @@ export interface AdminDeps {
   resources: ResourceMonitor;
   deployer: Deployer;
   backup?: Backup | null;
+  security: SecurityLog;
   github?: Partial<GitHubOptions>;
   challenges: Challenges;
 }
@@ -74,6 +76,8 @@ export interface Ctx {
   /** JSON の本文。読めない・大きすぎるときは 400 */
   body(limit?: number): Promise<Record<string, unknown>>;
 }
+
+export const audit = (ctx: Ctx, input: SecurityEventInput) => ctx.deps.security.record({ user: ctx.user, ...requestInfo(ctx.req), ...input });
 
 /** auth が public 以外のルートで使う（ユーザーがいることは handler.ts が確かめている） */
 export const userOf = (ctx: Ctx): User => ctx.user as User;

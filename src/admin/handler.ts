@@ -18,6 +18,7 @@ import { managedFileRoutes } from "./routes/managed-files.ts";
 import { meRoutes } from "./routes/me.ts";
 import { observabilityRoutes } from "./routes/observability.ts";
 import { repoRoutes } from "./routes/repos.ts";
+import { securityRoutes } from "./routes/security.ts";
 import { siteAccessRoutes } from "./routes/site-access.ts";
 import { siteRoutes } from "./routes/sites.ts";
 import { userRoutes } from "./routes/users.ts";
@@ -48,6 +49,7 @@ const ROUTES = compile([
   ...deployRoutes,
   ...dataRoutes,
   ...observabilityRoutes,
+  ...securityRoutes,
 ]);
 
 /** web/admin の下のファイル（画面・スクリプト・スタイル・画像）を返す。なければ false */

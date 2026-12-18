@@ -30,6 +30,7 @@
     <a href="/docs/data">データベースとストレージ</a>
     <a href="/docs/backup">バックアップと復元</a>
     <a href="/docs/observability">可観測性とリソース</a>
+    <a href="/docs/security">セキュリティ</a>
     <a href="/docs/reference" aria-current="page">リファレンス</a>
   </nav>
   <main class="docs-body">
@@ -64,6 +65,7 @@
 <tr><th><code>KANZUME_ORIGIN</code></th><td>ルートドメインの URL。管理者設定のドメインより優先する</td></tr>
 <tr><th><code>KANZUME_SETUP_TOKEN</code></th><td>最初のパスキー登録に使うトークン。未設定なら起動ログに出る</td></tr>
 <tr><th><code>KANZUME_BACKUP_URL</code></th><td><a href="/docs/backup">バックアップ</a> の保存先</td></tr>
+<tr><th><code>KANZUME_ALERT_WEBHOOK_URL</code></th><td><a href="/docs/security">セキュリティの通知</a> を送る Webhook の URL。未設定なら通知しない</td></tr>
 <tr><th><code>KANZUME_MAX_UPLOAD_MB</code></th><td>デプロイ・アップロードの上限（50）</td></tr>
 <tr><th><code>KANZUME_REPO_QUOTA_MB</code></th><td>Git リポジトリ 1 つの容量の上限（200）</td></tr>
 <tr><th><code>KANZUME_CPU_TIMEOUT_MS</code></th><td>Worker の同期処理の打ち切り時間（5000）</td></tr>
@@ -95,7 +97,7 @@
 npm run dev
 npm test</code></pre>
 <p>Node 24 の型ストリップで TypeScript をそのまま実行します（ビルド不要）。</p>
-    <nav class="docs-pager"><a href="/docs/observability">← 可観測性とリソース</a><span></span></nav>
+    <nav class="docs-pager"><a href="/docs/security">← セキュリティ</a><span></span></nav>
   </main>
 </div>
 <footer class="footer">

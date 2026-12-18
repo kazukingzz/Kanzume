@@ -10,12 +10,14 @@ import { DeployLog, type Deployer } from "./deployer.ts";
 import { tokenGuard } from "./guard.ts";
 import { sanitizeSource } from "./history.ts";
 import { extractTarGz } from "./tar.ts";
+import { requestInfo, type SecurityLog } from "../security/audit.ts";
 
 interface Deps {
   config: Config;
   state: AdminState;
   sites: Sites;
   deployer: Deployer;
+  security: SecurityLog;
 }
 
 /** Action が tar.gz に入れる、デプロイの情報（コミット・ソース・ビルドログ） */
@@ -30,13 +32,26 @@ function parseJson(file: UploadedFile | undefined): unknown {
   }
 }
 
-export function createDeployHandler({ config, state, sites, deployer }: Deps) {
+export function createDeployHandler({ config, state, sites, deployer, security }: Deps) {
+  const recordTokenUse = (req: IncomingMessage, token: string, via: string, site: string | null) => {
+    const found = state.findUserToken(token);
+    if (found)
+      security.record({
+        type: "token.use",
+        user: found.user,
+        ...requestInfo(req),
+        target: `token:${found.info.id}`,
+        detail: { via, site, token: found.info.name },
+      });
+  };
+
   async function handleDeploy(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (req.method !== "POST") return sendJson(res, 405, { error: "POST で送ってください" }, { allow: "POST" });
     // 個人トークン。メンバーのトークンなら、デプロイできるのは参加しているサイトだけ
     const token = requestToken(req);
     const access = state.deployAccess(token);
     if (!access) return sendJson(res, 401, { error: "Token が違います" });
+    recordTokenUse(req, token, "deploy", normalizeSiteName(req.headers["x-kanzume-site"]) || null);
     // デプロイ先は Action の site（サイトの ID）で指定する（wrangler の name は使わない）。サイトは先に管理画面で追加しておく
     const site = normalizeSiteName(req.headers["x-kanzume-site"]);
     if (!site) return sendJson(res, 400, { error: "デプロイ先のサイトを指定してください（Action の site）" });
@@ -66,6 +81,13 @@ export function createDeployHandler({ config, state, sites, deployer }: Deps) {
         });
       });
       if (!result.ok) return sendJson(res, 400, { error: result.error });
+      security.record({
+        type: "deploy",
+        user: state.tokenUser(token),
+        ...requestInfo(req),
+        target: `site:${site}`,
+        detail: { via: "GitHub Actions", release: result.release.id },
+      });
       sendJson(res, 200, {
         name: site,
         release: result.release.id,
@@ -83,6 +105,7 @@ export function createDeployHandler({ config, state, sites, deployer }: Deps) {
     if (req.method !== "POST") return sendJson(res, 405, { error: "POST で送ってください" }, { allow: "POST" });
     const token = requestToken(req);
     if (!state.deployAccess(token)) return sendJson(res, 401, { error: "Token が違います" });
+    recordTokenUse(req, token, "deploy-report", null);
     const body = await readJson(req, 512 * 1024);
     // 報告できるのは、そのトークンで今デプロイできるサイトだけ（以前の Action は name で送る）。
     // サイトを決めない報告を受けないのは、どのサイトにも属さない失敗を、誰のトークンからでも履歴に足せてしまうため

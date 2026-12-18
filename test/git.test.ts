@@ -471,3 +471,23 @@ test("push のデプロイは、順番を待つ間にトークンを取り消す
   assert.match(output, /remote: デプロイに失敗しました: 受け付けたあとにトークンかログインが無効になったため/);
   assert.equal(sites.get("blog")!.get(), undefined);
 });
+
+test("git push と、push からのデプロイを、トークンの利用と一緒に監査ログに残す", { skip: NO_GIT }, async (t) => {
+  const { remote, security, createRepo } = await start(t);
+  await createRepo("blog");
+  const dir = workTree(t, { "wrangler.jsonc": JSON.stringify({ name: "blog", assets: { directory: "public" } }), "public/index.html": "hi" });
+  const push = await git(dir, ["push", remote("blog"), "main"]);
+  assert.equal(push.status, 0, push.output);
+
+  const events = security.list();
+  const pushed = events.find((e) => e.type === "git.push");
+  assert.equal(pushed?.target, "site:blog");
+  assert.equal(pushed?.ip, "127.0.0.1");
+  const deployed = events.find((e) => e.type === "deploy");
+  assert.equal(deployed?.target, "site:blog");
+  assert.equal(deployed?.detail.via, "git push");
+  assert.equal(deployed?.userId, pushed?.userId);
+  const uses = events.filter((e) => e.type === "token.use");
+  assert.equal(uses.length, 1, "同じトークン・IP の続けての利用は 1 件にまとめる");
+  assert.equal(uses[0].detail.via, "git");
+});
