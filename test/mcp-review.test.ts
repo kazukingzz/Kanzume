@@ -403,3 +403,41 @@ test("8. deploySiteFiles は受け付け時の byAdmin ではなく反映時の 
   assert.equal(outcome.ok, true);
   assert.equal(app.sites.memberDeployed("shop"), true);
 });
+
+test("9. MCP のセッション上限はユーザーごとで、使った順に古いものから消す", async (t) => {
+  const app = await start(t);
+  const member = await app.state.createUser("参加者", "member", []);
+  const { token: memberToken } = await app.state.createUserToken(member.id, "member", null);
+  const { sessionId: memberSession } = await app.initialize(memberToken);
+  const ids: string[] = [];
+  for (let i = 0; i < 1000; i++) {
+    const res = await app.post(app.token, {
+      jsonrpc: "2.0",
+      id: i,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "loop", version: "1" } },
+    });
+    assert.equal(res.status, 200);
+    const sid = res.headers.get("mcp-session-id")!;
+    if (i < 2) ids.push(sid);
+    await res.arrayBuffer();
+  }
+  // 別のユーザーのセッションは追い出されない
+  const memberList = await app.rpc(memberToken, memberSession, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+  assert.equal(memberList.res.status, 200);
+  // 最後に使ったセッションは残り、次に古いものが消える
+  const touched = await app.rpc(app.token, ids[0], { jsonrpc: "2.0", id: 2, method: "tools/list" });
+  assert.equal(touched.res.status, 200);
+  const extra = await app.post(app.token, {
+    jsonrpc: "2.0",
+    id: 1001,
+    method: "initialize",
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "loop", version: "1" } },
+  });
+  assert.equal(extra.status, 200);
+  await extra.arrayBuffer();
+  const stillTouched = await app.rpc(app.token, ids[0], { jsonrpc: "2.0", id: 3, method: "tools/list" });
+  assert.equal(stillTouched.res.status, 200, "使ったばかりのセッションは残る");
+  const evicted = await app.rpc(app.token, ids[1], { jsonrpc: "2.0", id: 4, method: "tools/list" });
+  assert.equal(evicted.res.status, 404, "次に古いセッションが消える");
+});

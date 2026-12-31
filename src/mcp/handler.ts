@@ -17,7 +17,7 @@ const SERVER_INFO = { name: "kanzume", version: "0.1.0" };
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
-const MAX_SESSIONS = 1000;
+const MAX_SESSIONS_PER_USER = 1000;
 
 interface Session {
   id: string;
@@ -91,12 +91,18 @@ export function createMcpHandler(deps: McpDeps) {
   // 展開後のサイズ・ファイル数は decodeInputFiles と extractTarGz が既存と同じ上限で確かめる
   const bodyLimit = Math.ceil((deps.config.maxUploadBytes * 4) / 3) + 4 * 1024 * 1024;
 
-  const pruneSessions = () => {
+  const pruneSessions = (userId: string) => {
     const now = Date.now();
     for (const [id, session] of sessions) if (now - session.lastSeen > SESSION_TTL_MS) sessions.delete(id);
-    while (sessions.size >= MAX_SESSIONS) {
-      const oldest = sessions.keys().next().value;
-      if (oldest === undefined) break;
+    for (;;) {
+      let count = 0;
+      let oldest: string | undefined;
+      for (const [id, session] of sessions) {
+        if (session.userId !== userId) continue;
+        count++;
+        if (oldest === undefined) oldest = id;
+      }
+      if (count < MAX_SESSIONS_PER_USER || oldest === undefined) break;
       sessions.delete(oldest);
     }
   };
@@ -187,7 +193,7 @@ export function createMcpHandler(deps: McpDeps) {
       recordTokenUse(req, current.token);
       const requested = typeof paramsObj.protocolVersion === "string" ? paramsObj.protocolVersion : "";
       const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
-      pruneSessions();
+      pruneSessions(current.user.id);
       const idValue = randomBytes(24).toString("base64url");
       const now = Date.now();
       sessions.set(idValue, {
@@ -226,6 +232,8 @@ export function createMcpHandler(deps: McpDeps) {
       return sendRpcError(res, 400, id, -32000, `未対応の MCP プロトコルバージョンです: ${versionHeader}`);
     }
     session.lastSeen = Date.now();
+    sessions.delete(sid);
+    sessions.set(sid, session);
 
     recordTokenUse(req, current.token);
     try {
