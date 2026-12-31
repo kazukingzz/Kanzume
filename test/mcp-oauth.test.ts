@@ -236,6 +236,7 @@ test("登録から許可・トークン取得・MCP の initialize・サイト�
   assert.match(page, /127\.0\.0\.1:33418/);
   assert.match(page, /管理者/);
   assert.match(page, /すべてのサイト/);
+  assert.match(page, /ログの閲覧/);
   assert.match(page, /許可する/);
 
   const back = await allow(app, app.cookie, query);
