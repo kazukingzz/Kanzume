@@ -6,6 +6,7 @@ import { loadConfig, type Config } from "./config.ts";
 import { Deployer } from "./deploy/deployer.ts";
 import type { GitHubOptions } from "./deploy/github.ts";
 import { createDeployHandler } from "./deploy/handler.ts";
+import { createMcpHandler } from "./mcp/handler.ts";
 import { DeployHistory } from "./deploy/history.ts";
 import { openEventsDb, openMetaDb } from "./observability/db.ts";
 import { Observability } from "./observability/events.ts";
@@ -133,6 +134,7 @@ export async function createServer(
   }
   const deps = { config, state, sites, repos, runtime, history, observability, resources, deployer, backup, security, github: options.github };
   const { handleDeploy, handleReport } = createDeployHandler(deps);
+  const handleMcp = createMcpHandler(deps);
   const handle = createRouter({
     ...deps,
     watchSiteData: backup
@@ -144,6 +146,7 @@ export async function createServer(
     handleAdmin: createAdminHandler(deps),
     handleDeploy,
     handleReport,
+    handleMcp,
     handleGit,
     handleHook,
     siteAuth: new SiteAuth(sites),

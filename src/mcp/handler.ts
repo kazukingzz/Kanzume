@@ -1,0 +1,249 @@
+/**
+ * MCP の Streamable HTTP エンドポイント（/_mcp）。
+ * 外部の MCP SDK を足さず、JSON-RPC 2.0 の initialize / tools/list / tools/call を既存の依存だけで扱う。
+ * 認証は個人デプロイトークン（Authorization: Bearer）で、メンバーのトークンは参加サイトだけに制限する
+ */
+import { createHash, randomBytes } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { User } from "../admin/state.ts";
+import { mib, UserFacingError } from "../errors.ts";
+import { configuredRootHost, readBody, requestHost, requestToken, sendJson } from "../http.ts";
+import { requestInfo } from "../security/audit.ts";
+import { buildTools, invokeTool, type McpDeps } from "./tools.ts";
+
+export const MCP_PATH = "/_mcp";
+
+const SERVER_INFO = { name: "kanzume", version: "0.1.0" };
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SESSIONS = 1000;
+
+interface Session {
+  id: string;
+  tokenHash: string;
+  userId: string;
+  protocolVersion: string;
+  lastSeen: number;
+}
+
+interface Auth {
+  token: string;
+  user: User;
+  access: { sites: string[] | null };
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+const tokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
+
+function originAllowed(req: IncomingMessage, deps: McpDeps): boolean {
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  const hostname = url.hostname.toLowerCase();
+  const requestHostname = requestHost(req).toLowerCase().replace(/:\d+$/, "");
+  if (hostname === requestHostname) return true;
+  const root = configuredRootHost(deps.config.origin, deps.state.domain);
+  return !!root && hostname === root.toLowerCase().replace(/:\d+$/, "");
+}
+
+/** クライアントが application/json を受け取れるか（text/event-stream だけを要求されたら応答できないので 406 にする） */
+function acceptsJson(req: IncomingMessage): boolean {
+  const raw = req.headers.accept;
+  if (!raw?.trim()) return true;
+  const types = raw
+    .toLowerCase()
+    .split(",")
+    .map((part) => part.trim().split(";")[0].trim());
+  return types.includes("*/*") || types.includes("application/json") || types.includes("application/*");
+}
+
+function sendRpcResult(res: ServerResponse, id: string | number | null, result: unknown, headers: Record<string, string> = {}): void {
+  sendJson(res, 200, { jsonrpc: "2.0", id, result }, headers);
+}
+
+function sendRpcError(
+  res: ServerResponse,
+  status: number,
+  id: string | number | null,
+  code: number,
+  message: string,
+  headers: Record<string, string> = {},
+): void {
+  sendJson(res, status, { jsonrpc: "2.0", id, error: { code, message } }, headers);
+}
+
+function headerValue(req: IncomingMessage, name: string): string | undefined {
+  const value = req.headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+export function createMcpHandler(deps: McpDeps) {
+  const tools = buildTools(deps.config);
+  const sessions = new Map<string, Session>();
+  // 本文の上限は、ファイルを Base64 で渡したとき（4/3 倍）と JSON のエスケープの余裕を見て決める。
+  // 展開後のサイズ・ファイル数は decodeInputFiles と extractTarGz が既存と同じ上限で確かめる
+  const bodyLimit = Math.ceil((deps.config.maxUploadBytes * 4) / 3) + 4 * 1024 * 1024;
+
+  const pruneSessions = () => {
+    const now = Date.now();
+    for (const [id, session] of sessions) if (now - session.lastSeen > SESSION_TTL_MS) sessions.delete(id);
+    while (sessions.size >= MAX_SESSIONS) {
+      const oldest = sessions.keys().next().value;
+      if (oldest === undefined) break;
+      sessions.delete(oldest);
+    }
+  };
+
+  const recordTokenUse = (req: IncomingMessage, token: string) => {
+    const found = deps.state.findUserToken(token);
+    if (!found) return;
+    deps.security.record({
+      type: "token.use",
+      user: found.user,
+      ...requestInfo(req),
+      target: `token:${found.info.id}`,
+      detail: { via: "mcp", site: null, token: found.info.name },
+    });
+  };
+
+  const authenticate = (req: IncomingMessage): Auth | null => {
+    const token = requestToken(req);
+    const access = deps.state.deployAccess(token);
+    const user = deps.state.tokenUser(token);
+    if (!access || !user) return null;
+    return { token, user, access };
+  };
+
+  return async function handleMcp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const method = req.method ?? "GET";
+    if (!originAllowed(req, deps)) return sendJson(res, 403, { error: "Origin が一致しません" });
+    const auth = authenticate(req);
+    if (!auth) return sendJson(res, 401, { error: "Token が違います" }, { "www-authenticate": 'Bearer realm="kanzume"' });
+
+    if (method === "DELETE") {
+      const sid = headerValue(req, "mcp-session-id");
+      if (!sid) return sendJson(res, 400, { error: "Mcp-Session-Id ヘッダーが必要です" });
+      const session = sessions.get(sid);
+      if (!session || session.tokenHash !== tokenHash(auth.token)) return sendJson(res, 404, { error: "セッションが見つかりません" });
+      sessions.delete(sid);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (method !== "POST") {
+      res.writeHead(405, { allow: "POST, DELETE", "content-type": "text/plain; charset=utf-8" });
+      res.end("Method Not Allowed");
+      return;
+    }
+    if (!acceptsJson(req)) return sendJson(res, 406, { error: "Accept に application/json を含めてください" });
+
+    const body = await readBody(req, bodyLimit);
+    if (!body) return sendJson(res, 413, { error: `リクエストの本文が大きすぎます（ファイルは ${mib(deps.config.maxUploadBytes)} 以内）` });
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body.toString("utf8"));
+    } catch {
+      return sendRpcError(res, 400, null, -32700, "JSON を解析できません");
+    }
+    if (!isObject(parsed) || parsed.jsonrpc !== "2.0" || typeof parsed.method !== "string") {
+      const id = isObject(parsed) && (typeof parsed.id === "string" || typeof parsed.id === "number") ? parsed.id : null;
+      return sendRpcError(res, 400, id, -32600, "不正な JSON-RPC リクエストです");
+    }
+    const idPresent = Object.hasOwn(parsed, "id");
+    const rawId = parsed.id;
+    if (idPresent && !(rawId === null || typeof rawId === "string" || typeof rawId === "number")) {
+      return sendRpcError(res, 400, null, -32600, "id が不正です");
+    }
+    const id = idPresent ? (rawId as string | number | null) : null;
+    const rpcMethod = parsed.method;
+    const params = parsed.params;
+    if (params !== undefined && !isObject(params)) {
+      if (!idPresent) {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      return sendRpcError(res, 200, id, -32602, "params はオブジェクトにしてください");
+    }
+    const paramsObj = isObject(params) ? params : {};
+
+    // 通知（id なし）は応答を返さず 202 にする（notifications/initialized など）
+    if (!idPresent) {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+
+    if (rpcMethod === "initialize") {
+      recordTokenUse(req, auth.token);
+      const requested = typeof paramsObj.protocolVersion === "string" ? paramsObj.protocolVersion : "";
+      const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
+      pruneSessions();
+      const idValue = randomBytes(24).toString("base64url");
+      const now = Date.now();
+      sessions.set(idValue, {
+        id: idValue,
+        tokenHash: tokenHash(auth.token),
+        userId: auth.user.id,
+        protocolVersion,
+        lastSeen: now,
+      });
+      return sendRpcResult(
+        res,
+        id,
+        {
+          protocolVersion,
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: SERVER_INFO,
+          instructions: "Kanzume のサイト一覧・作成・デプロイを行う MCP サーバーです。ファイル群は deploy_site か create_and_deploy_site でデプロイできます。",
+        },
+        { "mcp-session-id": idValue },
+      );
+    }
+
+    const sid = headerValue(req, "mcp-session-id");
+    if (!sid) return sendRpcError(res, 400, id, -32000, "Mcp-Session-Id ヘッダーが必要です（initialize の応答で返った値を使ってください）");
+    const session = sessions.get(sid);
+    const hash = tokenHash(auth.token);
+    if (!session || session.tokenHash !== hash) {
+      return sendRpcError(res, 404, id, -32001, "セッションが見つかりません。initialize からやり直してください");
+    }
+    if (Date.now() - session.lastSeen > SESSION_TTL_MS) {
+      sessions.delete(sid);
+      return sendRpcError(res, 404, id, -32001, "セッションの期限が切れました。initialize からやり直してください");
+    }
+    const versionHeader = headerValue(req, "mcp-protocol-version");
+    if (versionHeader && !SUPPORTED_PROTOCOL_VERSIONS.includes(versionHeader)) {
+      return sendRpcError(res, 400, id, -32000, `未対応の MCP プロトコルバージョンです: ${versionHeader}`);
+    }
+    session.lastSeen = Date.now();
+
+    recordTokenUse(req, auth.token);
+    try {
+      if (rpcMethod === "ping") return sendRpcResult(res, id, {});
+      if (rpcMethod === "tools/list") return sendRpcResult(res, id, { tools });
+      if (rpcMethod === "tools/call") {
+        const toolName = paramsObj.name;
+        if (typeof toolName !== "string" || !toolName) return sendRpcError(res, 200, id, -32602, "ツール名を指定してください");
+        const toolArgs = paramsObj.arguments;
+        if (toolArgs !== undefined && !isObject(toolArgs)) return sendRpcError(res, 200, id, -32602, "arguments はオブジェクトにしてください");
+        const result = await invokeTool(deps, req, auth.token, auth.user, auth.access, toolName, isObject(toolArgs) ? toolArgs : {});
+        if (result === null) return sendRpcError(res, 200, id, -32602, `ツール ${toolName} はありません`);
+        if (!result.ok) return sendRpcResult(res, id, { content: [{ type: "text", text: result.error }], isError: true });
+        return sendRpcResult(res, id, { content: [{ type: "text", text: JSON.stringify(result.data) }] });
+      }
+      return sendRpcError(res, 200, id, -32601, `メソッド ${rpcMethod} はありません`);
+    } catch (err) {
+      console.error("[mcp] リクエストの処理で例外:", err);
+      const message = err instanceof UserFacingError ? err.message : "サーバーでエラーが起きました";
+      return sendRpcError(res, 200, id, -32603, message);
+    }
+  };
+}

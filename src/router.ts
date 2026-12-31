@@ -15,6 +15,7 @@ import { siteDataSignature } from "./backup/data-watch.ts";
 import { MANAGED_PATHS, resolveManagedFile } from "./managed-files.ts";
 import { SITE_SESSION_COOKIE, type SiteAuth, siteRpId } from "./site-auth.ts";
 import { HOST_SESSION_COOKIE, SESSION_COOKIE } from "./admin/session.ts";
+import { MCP_PATH } from "./mcp/handler.ts";
 
 interface Deps {
   config: Config;
@@ -24,6 +25,7 @@ interface Deps {
   handleAdmin(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void>;
   handleDeploy(req: IncomingMessage, res: ServerResponse): Promise<void>;
   handleReport(req: IncomingMessage, res: ServerResponse): Promise<void>;
+  handleMcp(req: IncomingMessage, res: ServerResponse): Promise<void>;
   handleGit(req: IncomingMessage, res: ServerResponse, pathname: string, search: string): Promise<void>;
   handleHook(req: IncomingMessage, res: ServerResponse): Promise<void>;
   observability: Observability;
@@ -95,6 +97,7 @@ export function createRouter({
   handleAdmin,
   handleDeploy,
   handleReport,
+  handleMcp,
   handleGit,
   handleHook,
   observability,
@@ -203,6 +206,7 @@ export function createRouter({
     // デプロイと git はトークンを受け取るので、どのホストでも Kanzume が受ける（サイトの Worker に Authorization を渡さない）
     if (pathname === "/_api/deploy") return handleDeploy(req, res);
     if (pathname === "/_api/deploy/report") return handleReport(req, res);
+    if (pathname === MCP_PATH) return handleMcp(req, res);
     if (pathname.startsWith(`${GIT_PATH}/`)) return handleGit(req, res, pathname, search);
 
     const isAdmin = pathname === ADMIN_PATH || pathname.startsWith(`${ADMIN_PATH}/`);
