@@ -206,7 +206,7 @@ export function createRouter({
     // デプロイと git はトークンを受け取るので、どのホストでも Kanzume が受ける（サイトの Worker に Authorization を渡さない）
     if (pathname === "/_api/deploy") return handleDeploy(req, res);
     if (pathname === "/_api/deploy/report") return handleReport(req, res);
-    if (pathname === MCP_PATH) return handleMcp(req, res);
+    if (pathname === MCP_PATH || pathname.startsWith(`${MCP_PATH}/`)) return handleMcp(req, res);
     if (pathname.startsWith(`${GIT_PATH}/`)) return handleGit(req, res, pathname, search);
 
     const isAdmin = pathname === ADMIN_PATH || pathname.startsWith(`${ADMIN_PATH}/`);
