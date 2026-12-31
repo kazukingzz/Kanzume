@@ -65,7 +65,6 @@ export interface DeploySiteFilesInput {
   where?: string;
   user: User;
   guard: DeployGuard;
-  byAdmin: boolean;
   /** 管理画面のアップロードでは指定しない（画面側で確認済みなので、ここで断ると挙動が変わる） */
   confirm?: boolean;
 }
@@ -80,7 +79,7 @@ export type DeploySiteFilesOutcome =
  */
 export function deploySiteFiles(deps: SiteFilesDeps, input: DeploySiteFilesInput): Promise<DeploySiteFilesOutcome> {
   const { repos, deployer, sites } = deps;
-  const { siteName, files, hasConfig, message, user, guard, byAdmin } = input;
+  const { siteName, files, hasConfig, message, user, guard } = input;
   const overwriteError = `サイト ${siteName} には公開中のリリースがあります。置き換えるには confirm: true を指定してください`;
   return deployer.exclusive(siteName, async () => {
     // 本文を受け取る間・順番を待っている間に権限がなくなっていたら、コミットも作らない
@@ -116,7 +115,7 @@ export function deploySiteFiles(deps: SiteFilesDeps, input: DeploySiteFilesInput
       buildLog: [],
       where: input.where ?? "アップロードしたファイルのトップ",
       siteName,
-      byAdmin,
+      byAdmin: access.admin,
       guard,
     }).catch(async (err: unknown) => {
       await discard();

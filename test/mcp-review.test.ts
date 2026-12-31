@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { deploySiteFiles } from "../src/deploy/site-files.ts";
 import { manifest, tarGz } from "./helpers.ts";
 import { startApp } from "./fixtures.ts";
 
@@ -199,4 +200,25 @@ test("7. deploy_site は順番待ちの間に公開されたリリースを conf
   assert.equal(result.isError, true);
   assert.match(result.error, /confirm: true/);
   assert.equal(await (await app.site("waited.localhost")).text(), "existing");
+});
+
+test("8. deploySiteFiles は受け付け時の byAdmin ではなく反映時の access.admin を使う", async (t) => {
+  const app = await start(t);
+  await app.sites.ensure("shop");
+  const user = app.state.user(app.state.setupUserId)!;
+  const input = {
+    siteName: "shop",
+    files: [
+      { path: "wrangler.jsonc", data: Buffer.from(JSON.stringify({ name: "shop", compatibility_date: "2026-10-01", assets: { directory: "public" } })) },
+      { path: "public/index.html", data: Buffer.from("x") },
+    ],
+    hasConfig: true,
+    message: "test",
+    user,
+    guard: () => ({ ok: true as const, admin: false }),
+    byAdmin: true,
+  } as unknown as Parameters<typeof deploySiteFiles>[1];
+  const outcome = await deploySiteFiles({ repos: app.repos, deployer: app.deployer, sites: app.sites }, input);
+  assert.equal(outcome.ok, true);
+  assert.equal(app.sites.memberDeployed("shop"), true);
 });

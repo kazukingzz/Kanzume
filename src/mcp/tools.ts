@@ -256,7 +256,6 @@ async function deploySite(
     return { ok: false, error: `サイト ${name} には公開中のリリースがあります。置き換えるには confirm: true を指定してください` };
   }
   const guard = tokenGuard(deps.state, deps.sites, token, name);
-  const byAdmin = access.sites === null;
   try {
     // 展開したファイルとビルドでメモリを多く使うので、ほかの大きなデプロイと 1 つずつにする
     return await deps.deployer.intake(async () => {
@@ -273,7 +272,6 @@ async function deploySite(
           where: "デプロイするファイルのトップ",
           user,
           guard,
-          byAdmin,
           confirm: args.confirm === true,
         },
       );
@@ -339,7 +337,6 @@ async function createAndDeploySite(
           where: "デプロイするファイルのトップ",
           user,
           guard,
-          byAdmin: true,
         },
       );
       if (!outcome.ok) {

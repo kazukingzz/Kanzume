@@ -88,7 +88,7 @@ async function upload(ctx: Ctx) {
     // 同じサイトの git push とは 1 つずつ（コミット → デプロイ → ブランチを進める、の間に push を挟まない）
     const outcome = await deploySiteFiles(
       { repos, deployer, sites },
-      { siteName: name, files: prepared.files, hasConfig: prepared.hasConfig, message, user, guard, byAdmin: ctx.isAdmin },
+      { siteName: name, files: prepared.files, hasConfig: prepared.hasConfig, message, user, guard },
     );
     if (!outcome.ok) return fail(outcome.status, outcome.error);
     audit(ctx, { type: "deploy", target: `site:${name}`, detail: { via: "upload", files: prepared.count, release: outcome.release } });
