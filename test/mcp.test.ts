@@ -22,7 +22,7 @@ async function start(t: TestContext, env: Record<string, string> = {}) {
       body: typeof body === "string" ? body : JSON.stringify(body),
     });
 
-  const initialize = async (token = app.token, protocolVersion = "2025-03-26") => {
+  const initialize = async (token = app.token, protocolVersion = "2025-06-18") => {
     const res = await post(token, {
       jsonrpc: "2.0",
       id: 1,
@@ -71,7 +71,7 @@ test("未認証は 401、initialize でセッションを作り、tools/list と
   assert.equal((await fetch(`${base}/_mcp`)).status, 401);
 
   const { sessionId, init } = await app.initialize();
-  assert.equal(init.protocolVersion, "2025-03-26");
+  assert.equal(init.protocolVersion, "2025-06-18");
   assert.equal(init.serverInfo.name, "kanzume");
   assert.equal(init.capabilities.tools.listChanged, false);
 

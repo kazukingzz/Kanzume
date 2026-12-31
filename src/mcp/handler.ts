@@ -14,7 +14,7 @@ import { buildTools, invokeTool, type McpDeps } from "./tools.ts";
 export const MCP_PATH = "/_mcp";
 
 const SERVER_INFO = { name: "kanzume", version: "0.1.0" };
-const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_SESSIONS_PER_USER = 1000;

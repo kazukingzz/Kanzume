@@ -441,3 +441,11 @@ test("9. MCP のセッション上限はユーザーごとで、使った順に�
   const evicted = await app.rpc(app.token, ids[1], { jsonrpc: "2.0", id: 4, method: "tools/list" });
   assert.equal(evicted.res.status, 404, "次に古いセッションが消える");
 });
+
+test("10. 未対応のプロトコルバージョンは既定の対応版に交渉する", async (t) => {
+  const app = await start(t);
+  const old = await app.initialize(undefined, "2025-03-26");
+  assert.equal(old.init.protocolVersion, "2025-06-18");
+  const batch = await app.post(app.token, JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "ping" }]));
+  assert.equal(batch.status, 400);
+});
