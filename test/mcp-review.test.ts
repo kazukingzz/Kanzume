@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { tarGz } from "./helpers.ts";
 import { startApp } from "./fixtures.ts";
 
 type RpcPayload = { jsonrpc: string; id: string | number | null; result?: any; error?: { code: number; message: string } };
@@ -72,4 +73,95 @@ test("1. /_mcp/ とその配下はサイトの Worker に渡さず Kanzume が�
   // 正しいトークンなら GET は 405（Kanzume が受ける）
   const get = await app.site("mcp-path.localhost", "/_mcp/", { headers: { authorization: `Bearer ${app.token}` } });
   assert.equal(get.status, 405);
+});
+
+test("2. MCP の files と tar_gz_base64 から .git / node_modules / __MACOSX / .DS_Store を除き、0 件ならエラー", async (t) => {
+  const app = await start(t);
+  const { sessionId } = await app.initialize();
+  await app.callTool(app.token, sessionId, "create_site", { name: "mcp-filter-files" });
+  await app.callTool(app.token, sessionId, "create_site", { name: "mcp-filter-tar" });
+
+  const files = await app.callTool(app.token, sessionId, "deploy_site", {
+    site: "mcp-filter-files",
+    files: [
+      { path: "index.html", content: "<h1>clean</h1>" },
+      { path: ".git/config", content: "secret" },
+      { path: "node_modules/pkg/index.js", content: "module.exports = 1;" },
+      { path: "__MACOSX/._index.html", content: "junk" },
+      { path: ".DS_Store", content: "junk" },
+    ],
+  });
+  assert.equal(files.isError, false, files.isError ? files.error : "");
+  assert.deepEqual(
+    (await app.repos.tree("mcp-filter-files", "main")).map((f) => f.path),
+    ["public/index.html", "wrangler.jsonc"],
+  );
+
+  const archive = tarGz(t, {
+    "index.html": "<h1>clean tar</h1>",
+    ".git/config": "secret",
+    "node_modules/pkg/index.js": "module.exports = 1;",
+    "__MACOSX/._index.html": "junk",
+    ".DS_Store": "junk",
+  });
+  const tar = await app.callTool(app.token, sessionId, "deploy_site", { site: "mcp-filter-tar", tar_gz_base64: archive.toString("base64") });
+  assert.equal(tar.isError, false, tar.isError ? tar.error : "");
+  assert.deepEqual(
+    (await app.repos.tree("mcp-filter-tar", "main")).map((f) => f.path),
+    ["public/index.html", "wrangler.jsonc"],
+  );
+
+  const onlyIgnoredFiles = await app.callTool(app.token, sessionId, "deploy_site", {
+    site: "mcp-filter-files",
+    confirm: true,
+    files: [
+      { path: ".git/config", content: "secret" },
+      { path: "node_modules/pkg/index.js", content: "x" },
+      { path: ".DS_Store", content: "x" },
+    ],
+  });
+  assert.equal(onlyIgnoredFiles.isError, true);
+  assert.match(onlyIgnoredFiles.error, /ファイルがありません/);
+
+  const ignoredTar = tarGz(t, { ".git/config": "secret", "__MACOSX/._x": "junk" });
+  const onlyIgnoredTar = await app.callTool(app.token, sessionId, "deploy_site", {
+    site: "mcp-filter-tar",
+    confirm: true,
+    tar_gz_base64: ignoredTar.toString("base64"),
+  });
+  assert.equal(onlyIgnoredTar.isError, true);
+  assert.match(onlyIgnoredTar.error, /ファイルがありません/);
+});
+
+test("3. MCP の tar.gz と files は全ファイル共通の先頭フォルダを外し、tar の中の設定も見つける", async (t) => {
+  const app = await start(t);
+  const { sessionId } = await app.initialize();
+  await app.callTool(app.token, sessionId, "create_site", { name: "mcp-folder-tar" });
+  await app.callTool(app.token, sessionId, "create_site", { name: "mcp-folder-files" });
+
+  const archive = tarGz(t, {
+    "my-app/wrangler.jsonc": JSON.stringify({ name: "ignored", main: "src/index.js", compatibility_date: "2026-10-01" }),
+    "my-app/src/index.js": `export default { fetch: () => new Response("from folder worker") };`,
+  });
+  const tar = await app.callTool(app.token, sessionId, "deploy_site", { site: "mcp-folder-tar", tar_gz_base64: archive.toString("base64") });
+  assert.equal(tar.isError, false, tar.isError ? tar.error : "");
+  assert.equal(tar.data.static, false);
+  assert.notEqual(app.sites.get("mcp-folder-tar")!.get()!.manifest.main, null);
+  assert.equal(await (await app.site("mcp-folder-tar.localhost")).text(), "from folder worker");
+  assert.deepEqual(
+    (await app.repos.tree("mcp-folder-tar", "main")).map((f) => f.path),
+    ["src/index.js", "wrangler.jsonc"],
+  );
+
+  const files = await app.callTool(app.token, sessionId, "deploy_site", {
+    site: "mcp-folder-files",
+    files: [{ path: "dist/index.html", content: "<h1>from dist folder</h1>" }],
+  });
+  assert.equal(files.isError, false, files.isError ? files.error : "");
+  assert.equal(files.data.static, true);
+  assert.equal(await (await app.site("mcp-folder-files.localhost")).text(), "<h1>from dist folder</h1>");
+  assert.deepEqual(
+    (await app.repos.tree("mcp-folder-files", "main")).map((f) => f.path),
+    ["public/index.html", "wrangler.jsonc"],
+  );
 });

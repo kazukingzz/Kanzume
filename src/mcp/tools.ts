@@ -5,7 +5,7 @@ import type { Config } from "../config.ts";
 import type { Deployer } from "../deploy/deployer.ts";
 import { tokenGuard } from "../deploy/guard.ts";
 import type { DeployHistory } from "../deploy/history.ts";
-import { deploySiteFiles, prepareSiteFiles } from "../deploy/site-files.ts";
+import { deploySiteFiles, prepareSiteFiles, SKIP_UPLOAD_PATH, stripCommonTopFolder } from "../deploy/site-files.ts";
 import { extractTarGz, MAX_FILES, safePath } from "../deploy/tar.ts";
 import { mib, tooLarge, UserFacingError } from "../errors.ts";
 import type { Repos } from "../git/repos.ts";
@@ -133,20 +133,26 @@ function decodeInputFiles(args: ToolArgs, maxBytes: number): UploadedFile[] {
     if (typeof args.tar_gz_base64 !== "string") throw new UserFacingError("tar_gz_base64 は文字列にしてください");
     const gz = decodeBase64(args.tar_gz_base64, "tar_gz_base64");
     if (gz.length > maxBytes) throw tooLarge(maxBytes);
-    const files = extractTarGz(gz, maxBytes, { skipLinks: true });
+    const files = extractTarGz(gz, maxBytes, { skipLinks: true }).filter((f) => !SKIP_UPLOAD_PATH.test(f.path));
     if (!files.length) throw new UserFacingError("ファイルがありません");
-    return files;
+    return stripCommonTopFolder(files);
   }
   if (!Array.isArray(args.files)) throw new UserFacingError("files はファイルの配列にしてください");
   if (!args.files.length) throw new UserFacingError("ファイルがありません");
-  if (args.files.length > MAX_FILES) throw new UserFacingError(`ファイル数が多すぎます（上限 ${MAX_FILES}）`);
-  const files: UploadedFile[] = [];
-  let total = 0;
+  const entries: { filePath: string; entry: Record<string, unknown> }[] = [];
   for (const entry of args.files) {
     if (!isObject(entry)) throw new UserFacingError("files の各要素は { path, content } または { path, content_base64 } にしてください");
     if (typeof entry.path !== "string") throw new UserFacingError("files の各要素に path を指定してください");
     const filePath = safePath(entry.path);
     if (!filePath) throw new UserFacingError(`ファイルのパスが不正です: ${entry.path}`);
+    if (SKIP_UPLOAD_PATH.test(filePath)) continue;
+    entries.push({ filePath, entry });
+  }
+  if (!entries.length) throw new UserFacingError("ファイルがありません");
+  if (entries.length > MAX_FILES) throw new UserFacingError(`ファイル数が多すぎます（上限 ${MAX_FILES}）`);
+  const files: UploadedFile[] = [];
+  let total = 0;
+  for (const { filePath, entry } of entries) {
     const hasText = entry.content !== undefined && entry.content !== null;
     const hasBase64 = entry.content_base64 !== undefined && entry.content_base64 !== null;
     if (hasText && hasBase64) throw new UserFacingError(`${filePath} は content と content_base64 のどちらか一方だけ指定してください`);
@@ -164,7 +170,7 @@ function decodeInputFiles(args: ToolArgs, maxBytes: number): UploadedFile[] {
     if (total > maxBytes) throw tooLarge(maxBytes);
     files.push({ path: filePath, data });
   }
-  return files;
+  return stripCommonTopFolder(files);
 }
 
 function siteUrl(deps: McpDeps, req: IncomingMessage, name: string): { url: string; subdomainUrl: string } {

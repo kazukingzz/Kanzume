@@ -12,6 +12,19 @@ export interface SiteFilesDeps {
   deployer: Deployer;
 }
 
+export const SKIP_UPLOAD_PATH = /(^|\/)(\.git|node_modules|__MACOSX)(\/|$)|(^|\/)\.DS_Store$/;
+
+/** 管理画面の prepareUpload に寄せずここで外すのは、管理画面のアップロードの挙動を変えないため */
+export function stripCommonTopFolder(files: UploadedFile[]): UploadedFile[] {
+  let out = files;
+  for (;;) {
+    const first = out[0]?.path.split("/")[0];
+    if (!first || !out.every((f) => f.path.startsWith(`${first}/`))) break;
+    out = out.map((f) => ({ path: f.path.slice(first.length + 1), data: f.data }));
+  }
+  return out;
+}
+
 export interface PreparedSiteFiles {
   files: UploadedFile[];
   hasConfig: boolean;
