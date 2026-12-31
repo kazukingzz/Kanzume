@@ -153,12 +153,7 @@ export function createMcpHandler(deps: McpDeps) {
 
     const dispatchBody = async (body: Buffer | null, insideIntake: boolean) => {
       if (!body) {
-        return sendJson(
-          res,
-          413,
-          { error: `リクエストの本文が大きすぎます（ファイルは ${mib(deps.config.maxUploadBytes)} 以内）` },
-          { connection: "close" },
-        );
+        return sendJson(res, 413, { error: `リクエストの本文が大きすぎます（ファイルは ${mib(deps.config.maxUploadBytes)} 以内）` }, { connection: "close" });
       }
       const current = authenticate(req);
       if (!current) return sendJson(res, 401, { error: "Token が違います" }, { "www-authenticate": 'Bearer realm="kanzume"' });
@@ -218,7 +213,8 @@ export function createMcpHandler(deps: McpDeps) {
             protocolVersion,
             capabilities: { tools: { listChanged: false } },
             serverInfo: SERVER_INFO,
-            instructions: "Kanzume のサイト一覧・作成・デプロイを行う MCP サーバーです。ファイル群は deploy_site か create_and_deploy_site でデプロイできます。",
+            instructions:
+              "Kanzume のサイト一覧・作成・デプロイを行う MCP サーバーです。ファイル群は deploy_site か create_and_deploy_site でデプロイできます。",
           },
           { "mcp-session-id": idValue },
         );

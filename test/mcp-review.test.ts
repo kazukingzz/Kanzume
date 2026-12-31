@@ -568,7 +568,13 @@ test("11. 深いパスの先頭フォルダ除去は 1 回の走査で終わり�
     stripCommonTopFolder(files).map((f) => f.path),
     ["index.html", "d/app.js"],
   );
-  assert.equal(stripCommonTopFolder([{ path: "a/b", data: Buffer.from("") }, { path: "a/b/c", data: Buffer.from("") }])[0].path, "b");
+  assert.equal(
+    stripCommonTopFolder([
+      { path: "a/b", data: Buffer.from("") },
+      { path: "a/b/c", data: Buffer.from("") },
+    ])[0].path,
+    "b",
+  );
   assert.equal(stripCommonTopFolder([{ path: "index.html", data: Buffer.from("") }])[0].path, "index.html");
 });
 
