@@ -18,13 +18,23 @@ export const SKIP_UPLOAD_PATH = /(^|\/)(\.git|node_modules|__MACOSX)(\/|$)|(^|\/
 
 /** 管理画面の prepareUpload に寄せずここで外すのは、管理画面のアップロードの挙動を変えないため */
 export function stripCommonTopFolder(files: UploadedFile[]): UploadedFile[] {
-  let out = files;
-  for (;;) {
-    const first = out[0]?.path.split("/")[0];
-    if (!first || !out.every((f) => f.path.startsWith(`${first}/`))) break;
-    out = out.map((f) => ({ path: f.path.slice(first.length + 1), data: f.data }));
+  if (!files.length) return files;
+  const first = files[0].path.split("/");
+  first.pop();
+  let depth = first.length;
+  const emptyAt = first.indexOf("");
+  if (emptyAt !== -1) depth = Math.min(depth, emptyAt);
+  for (let i = 1; i < files.length && depth > 0; i++) {
+    const parts = files[i].path.split("/");
+    const dirs = parts.length - 1;
+    if (dirs < depth) depth = dirs;
+    let common = 0;
+    while (common < depth && parts[common] === first[common]) common++;
+    depth = common;
   }
-  return out;
+  if (depth === 0) return files;
+  const prefixLength = first.slice(0, depth).join("/").length + 1;
+  return files.map((f) => ({ path: f.path.slice(prefixLength), data: f.data }));
 }
 
 export interface PreparedSiteFiles {

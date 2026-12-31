@@ -128,6 +128,15 @@ function decodeBase64(value: string, label: string): Buffer {
   return Buffer.from(cleaned, "base64");
 }
 
+const MAX_MCP_PATH_BYTES = 1024;
+const MAX_MCP_PATH_DEPTH = 64;
+
+/** MCP だけに上限を置くのは、共用の safePath や extractTarGz の既定の動きを管理画面・Actions でも変えないため */
+function checkMcpPath(filePath: string): void {
+  if (Buffer.byteLength(filePath, "utf8") > MAX_MCP_PATH_BYTES) throw new UserFacingError(`ファイルのパスが長すぎます（${MAX_MCP_PATH_BYTES} バイトまで）`);
+  if (filePath.split("/").length > MAX_MCP_PATH_DEPTH) throw new UserFacingError(`ファイルのパスが深すぎます（${MAX_MCP_PATH_DEPTH} 階層まで）`);
+}
+
 /** files / tar_gz_base64 を既存のアップロードと同じ UploadedFile[] にする（サイズ・ファイル数・パスの検査も同じ） */
 function decodeInputFiles(args: ToolArgs, maxBytes: number): UploadedFile[] {
   const hasFiles = args.files !== undefined && args.files !== null;
@@ -138,7 +147,9 @@ function decodeInputFiles(args: ToolArgs, maxBytes: number): UploadedFile[] {
     if (typeof args.tar_gz_base64 !== "string") throw new UserFacingError("tar_gz_base64 は文字列にしてください");
     const gz = decodeBase64(args.tar_gz_base64, "tar_gz_base64");
     if (gz.length > maxBytes) throw tooLarge(maxBytes);
-    const files = extractTarGz(gz, maxBytes, { skipLinks: true }).filter((f) => !SKIP_UPLOAD_PATH.test(f.path));
+    const extracted = extractTarGz(gz, maxBytes, { skipLinks: true });
+    for (const f of extracted) checkMcpPath(f.path);
+    const files = extracted.filter((f) => !SKIP_UPLOAD_PATH.test(f.path));
     if (!files.length) throw new UserFacingError("ファイルがありません");
     return stripCommonTopFolder(files);
   }
@@ -150,6 +161,7 @@ function decodeInputFiles(args: ToolArgs, maxBytes: number): UploadedFile[] {
     if (typeof entry.path !== "string") throw new UserFacingError("files の各要素に path を指定してください");
     const filePath = safePath(entry.path);
     if (!filePath) throw new UserFacingError(`ファイルのパスが不正です: ${entry.path}`);
+    checkMcpPath(filePath);
     if (SKIP_UPLOAD_PATH.test(filePath)) continue;
     entries.push({ filePath, entry });
   }

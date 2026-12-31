@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { test, type TestContext } from "node:test";
-import { deploySiteFiles } from "../src/deploy/site-files.ts";
-import { manifest, tarGz } from "./helpers.ts";
+import { deploySiteFiles, stripCommonTopFolder } from "../src/deploy/site-files.ts";
+import { manifest, rawTarEntry, rawTarGz, tarGz } from "./helpers.ts";
 import { startApp } from "./fixtures.ts";
 
 type RpcPayload = { jsonrpc: string; id: string | number | null; result?: any; error?: { code: number; message: string } };
@@ -55,6 +55,22 @@ async function start(t: TestContext, env: Record<string, string> = {}) {
   };
 
   return { ...app, post, initialize, rpc, callTool };
+}
+
+function paxTarGz(entries: Record<string, string>): Buffer {
+  const blocks: Buffer[] = [];
+  for (const [path, content] of Object.entries(entries)) {
+    const body = ` path=${path}\n`;
+    let length = Buffer.byteLength(body);
+    let record = `${length}${body}`;
+    while (Buffer.byteLength(record) !== length) {
+      length = Buffer.byteLength(record);
+      record = `${length}${body}`;
+    }
+    blocks.push(rawTarEntry("PaxHeader", Buffer.from(record), "x"));
+    blocks.push(rawTarEntry("file", Buffer.from(content)));
+  }
+  return rawTarGz(blocks);
 }
 
 /** Node の http.request で、本文を送り終わらずに開いたままにする */
@@ -497,4 +513,66 @@ test("10. 未対応のプロトコルバージョンは既定の対応版に交�
   assert.equal(old.init.protocolVersion, "2025-06-18");
   const batch = await app.post(app.token, JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "ping" }]));
   assert.equal(batch.status, 400);
+});
+
+test("11. 深いパスの先頭フォルダ除去は 1 回の走査で終わり、結果は今までと同じ", () => {
+  const depth = Math.floor((39 * 1024 - 5) / 2);
+  const deepPath = `${"a/".repeat(depth)}file`;
+  const started = performance.now();
+  const result = stripCommonTopFolder([{ path: deepPath, data: Buffer.from("x") }]);
+  const elapsed = performance.now() - started;
+  assert.equal(result[0].path, "file", "ファイル名は残す");
+  assert.ok(elapsed < 200, `${elapsed.toFixed(1)}ms`);
+
+  const files = [
+    { path: "a/b/c/index.html", data: Buffer.from("1") },
+    { path: "a/b/c/d/app.js", data: Buffer.from("2") },
+  ];
+  assert.deepEqual(
+    stripCommonTopFolder(files).map((f) => f.path),
+    ["index.html", "d/app.js"],
+  );
+  assert.equal(stripCommonTopFolder([{ path: "a/b", data: Buffer.from("") }, { path: "a/b/c", data: Buffer.from("") }])[0].path, "b");
+  assert.equal(stripCommonTopFolder([{ path: "index.html", data: Buffer.from("") }])[0].path, "index.html");
+});
+
+test("11. MCP は長すぎる・深すぎるパスを files と tar_gz_base64 の両方で先頭フォルダを外す前に断る", async (t) => {
+  const app = await start(t);
+  const { sessionId } = await app.initialize();
+  await app.callTool(app.token, sessionId, "create_site", { name: "mcp-path-limit" });
+  await app.callTool(app.token, sessionId, "create_site", { name: "mcp-path-limit-tar" });
+
+  const deepPath = `${"a/".repeat(65)}index.html`;
+  const longPath = `${Array.from({ length: 32 }, () => "a".repeat(40)).join("/")}/index.html`;
+
+  const deepFiles = await app.callTool(app.token, sessionId, "deploy_site", {
+    site: "mcp-path-limit",
+    files: [{ path: deepPath, content: "x" }],
+  });
+  assert.equal(deepFiles.isError, true);
+  assert.match(deepFiles.error, /深すぎ/);
+
+  const longFiles = await app.callTool(app.token, sessionId, "deploy_site", {
+    site: "mcp-path-limit",
+    files: [{ path: longPath, content: "x" }],
+  });
+  assert.equal(longFiles.isError, true);
+  assert.match(longFiles.error, /長すぎ/);
+
+  const deepTar = await app.callTool(app.token, sessionId, "deploy_site", {
+    site: "mcp-path-limit-tar",
+    tar_gz_base64: paxTarGz({ [deepPath]: "x" }).toString("base64"),
+  });
+  assert.equal(deepTar.isError, true);
+  assert.match(deepTar.error, /深すぎ/);
+
+  const longTar = await app.callTool(app.token, sessionId, "deploy_site", {
+    site: "mcp-path-limit-tar",
+    tar_gz_base64: paxTarGz({ [longPath]: "x" }).toString("base64"),
+  });
+  assert.equal(longTar.isError, true);
+  assert.match(longTar.error, /長すぎ/);
+
+  assert.equal(app.sites.get("mcp-path-limit")!.get(), undefined);
+  assert.equal(app.sites.get("mcp-path-limit-tar")!.get(), undefined);
 });
