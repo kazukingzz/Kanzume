@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import { test, type TestContext } from "node:test";
 import { deploySiteFiles } from "../src/deploy/site-files.ts";
 import { manifest, tarGz } from "./helpers.ts";
@@ -54,6 +55,36 @@ async function start(t: TestContext, env: Record<string, string> = {}) {
   };
 
   return { ...app, post, initialize, rpc, callTool };
+}
+
+/** Node の http.request で、本文を送り終わらずに開いたままにする */
+function slowRawPost(base: string, token: string, body: string, sessionId?: string) {
+  const url = new URL(base);
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${token}`,
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    "content-length": String(Buffer.byteLength(body)),
+  };
+  if (sessionId) headers["mcp-session-id"] = sessionId;
+  const req = http.request({ hostname: url.hostname, port: Number(url.port), path: "/_mcp", method: "POST", headers });
+  const response = new Promise<{ status: number; body: string }>((resolve, reject) => {
+    req.on("response", (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", reject);
+  });
+  response.catch(() => {});
+  req.write(body.slice(0, 10));
+  return {
+    finish: () => {
+      req.end(body.slice(10));
+      return response;
+    },
+    abort: () => req.destroy(),
+  };
 }
 
 test("1. /_mcp/ とその配下はサイトの Worker に渡さず Kanzume が受ける", async (t) => {
@@ -167,6 +198,62 @@ test("3. MCP の tar.gz と files は全ファイル共通の先頭フォルダ�
     (await app.repos.tree("mcp-folder-files", "main")).map((f) => f.path),
     ["public/index.html", "wrangler.jsonc"],
   );
+});
+
+test("5. 本文の受信後に権限をやり直し、待っている間に管理者でなくなったらサイトを作らない", async (t) => {
+  const app = await start(t);
+
+  // (a) 本文の受信中にトークンを取り消すと list_sites は 401 になり、古い access を使わない
+  const created = await app.state.createUserToken(app.state.setupUserId, "slow", null);
+  const { sessionId: slowSession } = await app.initialize(created.token);
+  const listBody = JSON.stringify({ jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "list_sites", arguments: {} } });
+  const slowList = slowRawPost(app.base, created.token, listBody, slowSession);
+  await sleep(150);
+  await app.state.revokeUserToken(app.state.setupUserId, created.info.id);
+  const listed = await slowList.finish();
+  assert.equal(listed.status, 401);
+  assert.equal(app.sites.has("stale-site"), false);
+
+  // (b) 本文の受信中に管理者からメンバーに外されると create_site は断る
+  const otherAdmin = await app.state.createUser("もう一人の管理者", "admin");
+  assert.ok(otherAdmin);
+  const { sessionId } = await app.initialize();
+  const createBody = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 21,
+    method: "tools/call",
+    params: { name: "create_site", arguments: { name: "stale-site" } },
+  });
+  const slowCreate = slowRawPost(app.base, app.token, createBody, sessionId);
+  await sleep(150);
+  await app.state.updateUser(app.state.setupUserId, { role: "member" });
+  const createRes = await slowCreate.finish();
+  assert.equal(createRes.status, 200);
+  const parsed = JSON.parse(createRes.body) as RpcPayload;
+  assert.equal(parsed.result.isError, true);
+  assert.match(parsed.result.content[0].text, /管理者/);
+  assert.equal(app.sites.has("stale-site"), false);
+});
+
+test("5. create_and_deploy_site は intake の順番待ちの後にも管理者かを確かめる", async (t) => {
+  const app = await start(t);
+  const otherAdmin = await app.state.createUser("もう一人の管理者", "admin");
+  assert.ok(otherAdmin);
+  const { sessionId } = await app.initialize();
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  void app.deployer.intake(() => held);
+  const pending = app.callTool(app.token, sessionId, "create_and_deploy_site", {
+    name: "demoted-site",
+    files: [{ path: "index.html", content: "x" }],
+  });
+  await sleep(200);
+  await app.state.updateUser(app.state.setupUserId, { role: "member" });
+  release();
+  const result = await pending;
+  assert.equal(result.isError, true);
+  assert.match(result.error, /管理者/);
+  assert.equal(app.sites.has("demoted-site"), false);
 });
 
 test("6a. 公開に成功したあとに URL を作れなくても、公開済みサイトを消さず成功として返す", async (t) => {

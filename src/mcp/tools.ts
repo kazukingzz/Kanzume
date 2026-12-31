@@ -212,10 +212,15 @@ function validateSiteName(input: unknown): string {
   return name;
 }
 
-async function createSite(deps: McpDeps, req: IncomingMessage, access: { sites: string[] | null }, args: ToolArgs): Promise<ToolResult> {
+function isAdminToken(deps: McpDeps, token: string): boolean {
+  return deps.state.deployAccess(token)?.sites === null;
+}
+
+async function createSite(deps: McpDeps, req: IncomingMessage, token: string, access: { sites: string[] | null }, args: ToolArgs): Promise<ToolResult> {
   if (access.sites !== null) return { ok: false, error: "サイトの作成は管理者のトークンだけができます" };
   const name = validateSiteName(args.name);
   if (deps.sites.has(name)) return { ok: false, error: `サイト ${name} は既にあります` };
+  if (!isAdminToken(deps, token)) return { ok: false, error: "サイトの作成は管理者のトークンだけができます" };
   try {
     if (!(await deps.sites.create(name))) return { ok: false, error: `サイト ${name} は既にあります` };
   } catch (err) {
@@ -334,6 +339,7 @@ async function createAndDeploySite(
   try {
     return await deps.deployer.intake(async () => {
       const files = decodeInputFiles(args, deps.config.maxUploadBytes);
+      if (!isAdminToken(deps, token)) return { ok: false, error: "サイトの作成は管理者のトークンだけができます" };
       if (deps.sites.has(name)) return { ok: false, error: alreadyExists };
       const store = await deps.sites.create(name);
       if (!store) return { ok: false, error: alreadyExists };
@@ -400,7 +406,7 @@ export async function invokeTool(
       case "list_sites":
         return listSites(deps, req, access);
       case "create_site":
-        return await createSite(deps, req, access, args);
+        return await createSite(deps, req, token, access, args);
       case "deploy_site":
         return await deploySite(deps, req, token, user, access, args);
       case "create_and_deploy_site":

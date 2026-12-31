@@ -146,6 +146,8 @@ export function createMcpHandler(deps: McpDeps) {
 
     const body = await readBody(req, bodyLimit);
     if (!body) return sendJson(res, 413, { error: `リクエストの本文が大きすぎます（ファイルは ${mib(deps.config.maxUploadBytes)} 以内）` });
+    const current = authenticate(req);
+    if (!current) return sendJson(res, 401, { error: "Token が違います" }, { "www-authenticate": 'Bearer realm="kanzume"' });
     let parsed: unknown;
     try {
       parsed = JSON.parse(body.toString("utf8"));
@@ -182,7 +184,7 @@ export function createMcpHandler(deps: McpDeps) {
     }
 
     if (rpcMethod === "initialize") {
-      recordTokenUse(req, auth.token);
+      recordTokenUse(req, current.token);
       const requested = typeof paramsObj.protocolVersion === "string" ? paramsObj.protocolVersion : "";
       const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
       pruneSessions();
@@ -190,8 +192,8 @@ export function createMcpHandler(deps: McpDeps) {
       const now = Date.now();
       sessions.set(idValue, {
         id: idValue,
-        tokenHash: tokenHash(auth.token),
-        userId: auth.user.id,
+        tokenHash: tokenHash(current.token),
+        userId: current.user.id,
         protocolVersion,
         lastSeen: now,
       });
@@ -211,7 +213,7 @@ export function createMcpHandler(deps: McpDeps) {
     const sid = headerValue(req, "mcp-session-id");
     if (!sid) return sendRpcError(res, 400, id, -32000, "Mcp-Session-Id ヘッダーが必要です（initialize の応答で返った値を使ってください）");
     const session = sessions.get(sid);
-    const hash = tokenHash(auth.token);
+    const hash = tokenHash(current.token);
     if (!session || session.tokenHash !== hash) {
       return sendRpcError(res, 404, id, -32001, "セッションが見つかりません。initialize からやり直してください");
     }
@@ -225,7 +227,7 @@ export function createMcpHandler(deps: McpDeps) {
     }
     session.lastSeen = Date.now();
 
-    recordTokenUse(req, auth.token);
+    recordTokenUse(req, current.token);
     try {
       if (rpcMethod === "ping") return sendRpcResult(res, id, {});
       if (rpcMethod === "tools/list") return sendRpcResult(res, id, { tools });
@@ -234,7 +236,7 @@ export function createMcpHandler(deps: McpDeps) {
         if (typeof toolName !== "string" || !toolName) return sendRpcError(res, 200, id, -32602, "ツール名を指定してください");
         const toolArgs = paramsObj.arguments;
         if (toolArgs !== undefined && !isObject(toolArgs)) return sendRpcError(res, 200, id, -32602, "arguments はオブジェクトにしてください");
-        const result = await invokeTool(deps, req, auth.token, auth.user, auth.access, toolName, isObject(toolArgs) ? toolArgs : {});
+        const result = await invokeTool(deps, req, current.token, current.user, current.access, toolName, isObject(toolArgs) ? toolArgs : {});
         if (result === null) return sendRpcError(res, 200, id, -32602, `ツール ${toolName} はありません`);
         if (!result.ok) return sendRpcResult(res, id, { content: [{ type: "text", text: result.error }], isError: true });
         return sendRpcResult(res, id, { content: [{ type: "text", text: JSON.stringify(result.data) }] });
