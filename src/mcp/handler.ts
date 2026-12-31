@@ -7,11 +7,12 @@ import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { User } from "../admin/state.ts";
 import { mib, UserFacingError } from "../errors.ts";
-import { configuredRootHost, readBody, requestHost, requestToken, sendJson } from "../http.ts";
+import { configuredRootHost, readBody, requestHost, requestToken, rootOrigin, sendJson } from "../http.ts";
 import { requestInfo } from "../security/audit.ts";
+import { MCP_PATH, PROTECTED_RESOURCE_METADATA_PATH } from "./constants.ts";
 import { buildTools, invokeTool, type McpDeps } from "./tools.ts";
 
-export const MCP_PATH = "/_mcp";
+export { MCP_PATH };
 
 const SERVER_INFO = { name: "kanzume", version: "0.1.0" };
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2024-11-05"];
@@ -22,7 +23,8 @@ const SMALL_BODY_LIMIT = 64 * 1024;
 
 interface Session {
   id: string;
-  tokenHash: string;
+  /** 個人トークンはトークンのハッシュ、OAuth は許可した接続の ID に結びつける */
+  credentialKey: string;
   userId: string;
   protocolVersion: string;
   lastSeen: number;
@@ -32,6 +34,10 @@ interface Auth {
   token: string;
   user: User;
   access: { sites: string[] | null };
+  credentialKey: string;
+  kind: "token" | "oauth";
+  connectionId: string | null;
+  clientName: string | null;
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -108,37 +114,77 @@ export function createMcpHandler(deps: McpDeps) {
     }
   };
 
-  const recordTokenUse = (req: IncomingMessage, token: string) => {
-    const found = deps.state.findUserToken(token);
-    if (!found) return;
+  const recordTokenUse = (req: IncomingMessage, auth: Auth) => {
+    if (auth.kind === "token") {
+      const found = deps.state.findUserToken(auth.token);
+      if (!found) return;
+      deps.security.record({
+        type: "token.use",
+        user: found.user,
+        ...requestInfo(req),
+        target: `token:${found.info.id}`,
+        detail: { via: "mcp", site: null, token: found.info.name },
+      });
+      return;
+    }
     deps.security.record({
       type: "token.use",
-      user: found.user,
+      user: auth.user,
       ...requestInfo(req),
-      target: `token:${found.info.id}`,
-      detail: { via: "mcp", site: null, token: found.info.name },
+      target: `oauth:${auth.connectionId}`,
+      detail: { via: "mcp", site: null, token: auth.clientName, connection: auth.connectionId },
     });
   };
 
   const authenticate = (req: IncomingMessage): Auth | null => {
     const token = requestToken(req);
-    const access = deps.state.deployAccess(token);
-    const user = deps.state.tokenUser(token);
-    if (!access || !user) return null;
-    return { token, user, access };
+    const credential = deps.state.mcpCredential(token);
+    if (!credential) return null;
+    if (credential.kind === "token") {
+      return {
+        token,
+        user: credential.user,
+        access: credential.access,
+        credentialKey: `token:${tokenHash(token)}`,
+        kind: "token",
+        connectionId: null,
+        clientName: null,
+      };
+    }
+    // トークンを出したときの resource と、今のこの Kanzume の MCP の URL が違うなら使わない
+    const expectedResource = `${rootOrigin(req, deps.config.origin, deps.state.domain)}${MCP_PATH}`;
+    if (credential.connection.resource !== expectedResource) return null;
+    return {
+      token,
+      user: credential.user,
+      access: credential.access,
+      credentialKey: `oauth:${credential.connection.id}`,
+      kind: "oauth",
+      connectionId: credential.connection.id,
+      clientName: credential.connection.clientName,
+    };
   };
+
+  const resourceMetadataUrl = (req: IncomingMessage) => `${rootOrigin(req, deps.config.origin, deps.state.domain)}${PROTECTED_RESOURCE_METADATA_PATH}`;
+  const unauthorized = (req: IncomingMessage, res: ServerResponse) =>
+    sendJson(
+      res,
+      401,
+      { error: "Token が違います" },
+      { "www-authenticate": `Bearer${requestToken(req) ? ' error="invalid_token",' : ""} resource_metadata="${resourceMetadataUrl(req)}"` },
+    );
 
   return async function handleMcp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = req.method ?? "GET";
     if (!originAllowed(req, deps)) return sendJson(res, 403, { error: "Origin が一致しません" });
     const auth = authenticate(req);
-    if (!auth) return sendJson(res, 401, { error: "Token が違います" }, { "www-authenticate": 'Bearer realm="kanzume"' });
+    if (!auth) return unauthorized(req, res);
 
     if (method === "DELETE") {
       const sid = headerValue(req, "mcp-session-id");
       if (!sid) return sendJson(res, 400, { error: "Mcp-Session-Id ヘッダーが必要です" });
       const session = sessions.get(sid);
-      if (!session || session.tokenHash !== tokenHash(auth.token)) return sendJson(res, 404, { error: "セッションが見つかりません" });
+      if (!session || session.credentialKey !== auth.credentialKey) return sendJson(res, 404, { error: "セッションが見つかりません" });
       sessions.delete(sid);
       res.writeHead(204);
       res.end();
@@ -156,7 +202,7 @@ export function createMcpHandler(deps: McpDeps) {
         return sendJson(res, 413, { error: `リクエストの本文が大きすぎます（ファイルは ${mib(deps.config.maxUploadBytes)} 以内）` }, { connection: "close" });
       }
       const current = authenticate(req);
-      if (!current) return sendJson(res, 401, { error: "Token が違います" }, { "www-authenticate": 'Bearer realm="kanzume"' });
+      if (!current) return unauthorized(req, res);
       let parsed: unknown;
       try {
         parsed = JSON.parse(body.toString("utf8"));
@@ -193,7 +239,7 @@ export function createMcpHandler(deps: McpDeps) {
       }
 
       if (rpcMethod === "initialize") {
-        recordTokenUse(req, current.token);
+        recordTokenUse(req, current);
         const requested = typeof paramsObj.protocolVersion === "string" ? paramsObj.protocolVersion : "";
         const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
         pruneSessions(current.user.id);
@@ -201,7 +247,7 @@ export function createMcpHandler(deps: McpDeps) {
         const now = Date.now();
         sessions.set(idValue, {
           id: idValue,
-          tokenHash: tokenHash(current.token),
+          credentialKey: current.credentialKey,
           userId: current.user.id,
           protocolVersion,
           lastSeen: now,
@@ -223,8 +269,7 @@ export function createMcpHandler(deps: McpDeps) {
       const sid = headerValue(req, "mcp-session-id");
       if (!sid) return sendRpcError(res, 400, id, -32000, "Mcp-Session-Id ヘッダーが必要です（initialize の応答で返った値を使ってください）");
       const session = sessions.get(sid);
-      const hash = tokenHash(current.token);
-      if (!session || session.tokenHash !== hash) {
+      if (!session || session.credentialKey !== current.credentialKey) {
         return sendRpcError(res, 404, id, -32001, "セッションが見つかりません。initialize からやり直してください");
       }
       if (Date.now() - session.lastSeen > SESSION_TTL_MS) {
@@ -239,7 +284,7 @@ export function createMcpHandler(deps: McpDeps) {
       sessions.delete(sid);
       sessions.set(sid, session);
 
-      recordTokenUse(req, current.token);
+      recordTokenUse(req, current);
       try {
         if (rpcMethod === "ping") return sendRpcResult(res, id, {});
         if (rpcMethod === "tools/list") return sendRpcResult(res, id, { tools });
@@ -286,7 +331,7 @@ export function createMcpHandler(deps: McpDeps) {
         return true;
       }
       const session = sessions.get(sid);
-      if (!session || session.tokenHash !== tokenHash(auth.token)) {
+      if (!session || session.credentialKey !== auth.credentialKey) {
         sendRpcError(res, 404, null, -32001, "セッションが見つかりません。initialize からやり直してください", { connection: "close" });
         return true;
       }

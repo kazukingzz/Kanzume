@@ -7,6 +7,7 @@ import { Deployer } from "./deploy/deployer.ts";
 import type { GitHubOptions } from "./deploy/github.ts";
 import { createDeployHandler } from "./deploy/handler.ts";
 import { createMcpHandler } from "./mcp/handler.ts";
+import { createOAuthHandler } from "./mcp/oauth.ts";
 import { DeployHistory } from "./deploy/history.ts";
 import { openEventsDb, openMetaDb } from "./observability/db.ts";
 import { Observability } from "./observability/events.ts";
@@ -80,7 +81,7 @@ function reservedLabels(config: Config, state: AdminState): Set<string> {
 
 export async function createServer(
   config: Config,
-  options: { github?: Partial<GitHubOptions>; backup?: Backup | null; alertFetch?: typeof fetch; alertWindowMs?: number } = {},
+  options: { github?: Partial<GitHubOptions>; backup?: Backup | null; alertFetch?: typeof fetch; alertWindowMs?: number; oauthFetch?: typeof fetch } = {},
 ) {
   applyUmask(config);
   setTrustProxy(config.trustProxy);
@@ -135,6 +136,7 @@ export async function createServer(
   const deps = { config, state, sites, repos, runtime, history, observability, resources, deployer, backup, security, github: options.github };
   const { handleDeploy, handleReport } = createDeployHandler(deps);
   const handleMcp = createMcpHandler(deps);
+  const handleOAuth = createOAuthHandler({ config, state, security, fetch: options.oauthFetch });
   const handle = createRouter({
     ...deps,
     watchSiteData: backup
@@ -147,6 +149,7 @@ export async function createServer(
     handleDeploy,
     handleReport,
     handleMcp,
+    handleOAuth,
     handleGit,
     handleHook,
     siteAuth: new SiteAuth(sites),

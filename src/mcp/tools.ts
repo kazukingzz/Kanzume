@@ -3,7 +3,7 @@ import type { IncomingMessage } from "node:http";
 import type { AdminState, User } from "../admin/state.ts";
 import type { Config } from "../config.ts";
 import type { Deployer } from "../deploy/deployer.ts";
-import { tokenGuard } from "../deploy/guard.ts";
+import { mcpGuard } from "../deploy/guard.ts";
 import type { DeployHistory } from "../deploy/history.ts";
 import { removeSiteData } from "../deploy/site-cleanup.ts";
 import { deploySiteFiles, prepareSiteFiles, SKIP_UPLOAD_PATH, stripCommonTopFolder } from "../deploy/site-files.ts";
@@ -225,7 +225,7 @@ function validateSiteName(input: unknown): string {
 }
 
 function isAdminToken(deps: McpDeps, token: string): boolean {
-  return deps.state.deployAccess(token)?.sites === null;
+  return deps.state.mcpCredential(token)?.access.sites === null;
 }
 
 async function createSite(deps: McpDeps, req: IncomingMessage, token: string, access: { sites: string[] | null }, args: ToolArgs): Promise<ToolResult> {
@@ -278,7 +278,7 @@ async function deploySite(
   if (deps.sites.deployed(name) && args.confirm !== true) {
     return { ok: false, error: `サイト ${name} には公開中のリリースがあります。置き換えるには confirm: true を指定してください` };
   }
-  const guard = tokenGuard(deps.state, deps.sites, token, name);
+  const guard = mcpGuard(deps.state, deps.sites, token, name);
   const runIntake = <T>(fn: () => Promise<T>): Promise<T> => (insideIntake ? fn() : deps.deployer.intake(fn));
   try {
     // 展開したファイルとビルドでメモリを多く使うので、ほかの大きなデプロイと 1 つずつにする
@@ -360,7 +360,7 @@ async function createAndDeploySite(
       const store = await deps.sites.create(name);
       if (!store) return { ok: false, error: alreadyExists };
       createdStore = store;
-      const guard = tokenGuard(deps.state, deps.sites, token, name);
+      const guard = mcpGuard(deps.state, deps.sites, token, name);
       const prepared = prepareSiteFiles(name, files);
       const message = `MCP から作成してデプロイ（${prepared.count} ファイル${prepared.hasConfig ? "" : "・静的サイト"}）`;
       const outcome = await deploySiteFiles(
