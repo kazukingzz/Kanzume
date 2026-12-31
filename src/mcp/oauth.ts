@@ -238,11 +238,49 @@ async function readLimited(res: Response, limit: number): Promise<Buffer | null>
   return Buffer.concat(chunks);
 }
 
-interface CimdHttpResult {
+export interface CimdHttpResult {
   status: number;
   contentType: string | null;
   cacheControl: string | null;
   body: Buffer | null;
+}
+
+export interface HttpsGetPinnedOptions {
+  /** 名前解決から本文の受信までの全体の期限（ms） */
+  timeoutMs?: number;
+  /** 呼び出し側で名前解決と共有する期限 */
+  signal?: AbortSignal;
+  /** テストの自己署名サーバーを検証するための CA。本番では指定しない（証明書の検証は常に有効） */
+  ca?: string | Buffer | Array<string | Buffer>;
+}
+
+function createDeadline(timeoutMs: number): { signal: AbortSignal; clear: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
+function waitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | null> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: T | null) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    const onAbort = () => finish(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => finish(value),
+      () => finish(null),
+    );
+  });
 }
 
 /**
@@ -250,21 +288,36 @@ interface CimdHttpResult {
  * 付け替えられる（DNS リバインディング）ため、https.request の lookup で確かめたアドレスだけを返す。
  * 接続先のホスト名は元のままなので、TLS の証明書とホスト名の検証も元のホスト名で行われる
  */
-function httpsGetPinned(url: URL, address: string, family: number): Promise<CimdHttpResult | null> {
+export function httpsGetPinned(url: URL, address: string, family: number, options: HttpsGetPinnedOptions | number = {}): Promise<CimdHttpResult | null> {
+  const opts = typeof options === "number" ? { timeoutMs: options } : options;
   const host = url.hostname.replace(/^\[|\]$/g, "");
+  const ownDeadline = opts.signal ? null : createDeadline(opts.timeoutMs ?? CIMD_TIMEOUT_MS);
+  const signal = opts.signal ?? ownDeadline!.signal;
   return new Promise((resolve) => {
     let settled = false;
+    let req: ReturnType<typeof httpsRequest> | undefined;
     const finish = (value: CimdHttpResult | null) => {
       if (settled) return;
       settled = true;
+      signal.removeEventListener("abort", onAbort);
+      ownDeadline?.clear();
       resolve(value);
     };
+    const onAbort = () => {
+      req?.destroy();
+      finish(null);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) {
+      finish(null);
+      return;
+    }
     const lookup: LookupFunction = (_hostname, options, callback) => {
       if (options.all) callback(null, [{ address, family }]);
       else callback(null, address, family);
     };
     try {
-      const req = httpsRequest(
+      req = httpsRequest(
         {
           protocol: "https:",
           hostname: host,
@@ -273,14 +326,17 @@ function httpsGetPinned(url: URL, address: string, family: number): Promise<Cimd
           method: "GET",
           headers: { accept: "application/json", host: url.host },
           lookup,
+          signal,
           ...(isIP(host) ? {} : { servername: host }),
+          ...(opts.ca !== undefined ? { ca: opts.ca } : {}),
         },
         (res) => {
+          res.on("error", () => finish(null));
           const status = res.statusCode ?? 0;
           const contentType = typeof res.headers["content-type"] === "string" ? res.headers["content-type"] : null;
           const cacheControl = typeof res.headers["cache-control"] === "string" ? res.headers["cache-control"] : null;
           if (status !== 200) {
-            res.resume();
+            res.destroy();
             finish({ status, contentType, cacheControl, body: null });
             return;
           }
@@ -302,13 +358,8 @@ function httpsGetPinned(url: URL, address: string, family: number): Promise<Cimd
             chunks.push(chunk);
           });
           res.on("end", () => finish({ status, contentType, cacheControl, body: Buffer.concat(chunks) }));
-          res.on("error", () => finish(null));
         },
       );
-      req.setTimeout(CIMD_TIMEOUT_MS, () => {
-        req.destroy();
-        finish(null);
-      });
       req.on("error", () => finish(null));
       req.end();
     } catch {
@@ -455,18 +506,18 @@ export function createOAuthHandler(deps: OAuthDeps) {
       response = { status: 200, contentType: type, cacheControl: res.headers.get("cache-control"), body };
     } else {
       const host = url.hostname.replace(/^\[|\]$/g, "");
-      let addresses: { address: string; family: number }[];
+      const deadline = createDeadline(CIMD_TIMEOUT_MS);
       try {
-        addresses = await dns.lookup(host, { all: true, verbatim: true });
-      } catch {
-        return null;
+        const addresses = await waitWithSignal(dns.lookup(host, { all: true, verbatim: true }), deadline.signal);
+        if (!addresses || deadline.signal.aborted || !addresses.length || addresses.some((a) => isPrivateAddress(a.address))) return null;
+        const pinned = addresses[0];
+        response = await httpsGetPinned(url, pinned.address, pinned.family, { signal: deadline.signal });
+        if (response?.status !== 200 || !response.body) return null;
+        const type = response.contentType;
+        if (type && !type.toLowerCase().includes("json")) return null;
+      } finally {
+        deadline.clear();
       }
-      if (!addresses.length || addresses.some((a) => isPrivateAddress(a.address))) return null;
-      const pinned = addresses[0];
-      response = await httpsGetPinned(url, pinned.address, pinned.family);
-      if (response?.status !== 200 || !response.body) return null;
-      const type = response.contentType;
-      if (type && !type.toLowerCase().includes("json")) return null;
     }
     const body = response.body;
     if (!body) return null;

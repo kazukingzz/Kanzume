@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
+import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { isPrivateAddress, redirectMatches } from "../src/mcp/oauth.ts";
+import { httpsGetPinned, isPrivateAddress, redirectMatches } from "../src/mcp/oauth.ts";
 import { startApp } from "./fixtures.ts";
 import { tarGz, toCjs } from "./helpers.ts";
 import { SoftAuthenticator } from "./webauthn.ts";
@@ -1152,4 +1155,105 @@ test("domain を設定したときは、Host ではなくそのドメインと�
   const unauth = await at("/_mcp", { method: "POST" });
   assert.equal(unauth.status, 401);
   assert.equal(unauth.headers.get("www-authenticate"), `Bearer resource_metadata="https://${ROOT}/.well-known/oauth-protected-resource/_mcp"`);
+});
+
+function selfSignedCert(t: TestContext): { key: Buffer; cert: Buffer } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kanzume-oauth-cert-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const keyPath = path.join(dir, "key.pem");
+  const certPath = path.join(dir, "cert.pem");
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-keyout",
+      keyPath,
+      "-out",
+      certPath,
+      "-days",
+      "1",
+      "-subj",
+      "/CN=localhost",
+      "-addext",
+      "subjectAltName=DNS:localhost",
+      "-addext",
+      "basicConstraints=critical,CA:TRUE",
+    ],
+    { stdio: "pipe" },
+  );
+  return { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) };
+}
+
+async function startHttpsServer(t: TestContext, creds: { key: Buffer; cert: Buffer }, handler: http.RequestListener) {
+  const server = https.createServer(creds, handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  t.after(() => {
+    server.closeAllConnections?.();
+    server.close();
+  });
+  return { server, url: new URL(`https://localhost:${(server.address() as { port: number }).port}/client.json`) };
+}
+
+test("httpsGetPinned は全体の期限で打ち切り、少しずつ送り続ける本文でも5秒を超えて続かない", async (t) => {
+  const creds = selfSignedCert(t);
+  let writes = 0;
+  let closed = false;
+  let timer: NodeJS.Timeout | undefined;
+  const { url } = await startHttpsServer(t, creds, (_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.write("{");
+    timer = setInterval(() => {
+      writes++;
+      if (!res.destroyed) res.write(" ");
+    }, 25);
+    res.on("close", () => {
+      if (timer) clearInterval(timer);
+      closed = true;
+    });
+  });
+  t.after(() => clearInterval(timer));
+  const started = Date.now();
+  const result = await Promise.race([httpsGetPinned(url, "127.0.0.1", 4, { ca: creds.cert, timeoutMs: 250 }), sleep(2500).then(() => "hung" as const)]);
+  const elapsed = Date.now() - started;
+  assert.equal(result, null, "全体の期限で打ち切る");
+  assert.ok(elapsed >= 150 && elapsed < 1500, `elapsed=${elapsed}`);
+  for (let i = 0; i < 50 && !closed; i++) await sleep(20);
+  assert.equal(closed, true, "打ち切ったら接続を閉じる");
+  assert.ok(writes >= 2, `少しずつ届いていた (writes=${writes})`);
+});
+
+test("httpsGetPinned は 200 以外の応答を読み続けずに閉じ、証明書の検証も緩めない", async (t) => {
+  const creds = selfSignedCert(t);
+  let closed = false;
+  let timer: NodeJS.Timeout | undefined;
+  const { url } = await startHttpsServer(t, creds, (_req, res) => {
+    res.writeHead(404, { "content-type": "application/json" });
+    res.write("{");
+    res.flushHeaders();
+    timer = setInterval(() => {
+      if (!res.destroyed) res.write(" ");
+    }, 20);
+    res.on("close", () => {
+      if (timer) clearInterval(timer);
+      closed = true;
+    });
+  });
+  t.after(() => clearInterval(timer));
+
+  const untrusted = await Promise.race([httpsGetPinned(url, "127.0.0.1", 4, { timeoutMs: 500 }), sleep(1500).then(() => "hung" as const)]);
+  assert.equal(untrusted, null, "自己署名の証明書は既定の CA では通さない（検証を緩めない）");
+
+  const started = Date.now();
+  const result = await Promise.race([httpsGetPinned(url, "127.0.0.1", 4, { ca: creds.cert, timeoutMs: 2000 }), sleep(1500).then(() => "hung" as const)]);
+  const elapsed = Date.now() - started;
+  assert.notEqual(result, "hung", "404 の本文を待ち続けずに返す");
+  assert.ok(elapsed < 800, `elapsed=${elapsed}`);
+  assert.equal((result as { status: number }).status, 404);
+  assert.equal((result as { body: Buffer | null }).body, null);
+  for (let i = 0; i < 50 && !closed; i++) await sleep(20);
+  assert.equal(closed, true, "200 以外の応答は読み続けず接続を閉じる");
 });
