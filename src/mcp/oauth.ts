@@ -605,9 +605,9 @@ export function createOAuthHandler(deps: OAuthDeps) {
   };
 
   const capabilityText = (user: User): string => {
-    if (user.role === "admin") return "すべてのサイトの一覧・作成・デプロイができます（管理者）。";
-    if (!user.sites.length) return "参加しているサイトはありません。サイトの一覧は空で、デプロイはできません。";
-    return `参加しているサイト（${user.sites.join(", ")}）の一覧・デプロイができます。`;
+    if (user.role === "admin") return "すべてのサイトの一覧・作成・デプロイ・ログの閲覧ができます（管理者）。";
+    if (!user.sites.length) return "参加しているサイトはありません。サイトの一覧は空で、デプロイやログの閲覧はできません。";
+    return `参加しているサイト（${user.sites.join(", ")}）の一覧・デプロイ・ログの閲覧ができます。`;
   };
 
   const consentPage = (user: User, params: AuthorizeParams, fields: URLSearchParams, consent: string): string => {
