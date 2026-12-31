@@ -247,6 +247,7 @@ async function deploySite(
   user: User,
   access: { sites: string[] | null },
   args: ToolArgs,
+  insideIntake: boolean,
 ): Promise<ToolResult> {
   let name: string;
   try {
@@ -266,9 +267,10 @@ async function deploySite(
     return { ok: false, error: `サイト ${name} には公開中のリリースがあります。置き換えるには confirm: true を指定してください` };
   }
   const guard = tokenGuard(deps.state, deps.sites, token, name);
+  const runIntake = <T>(fn: () => Promise<T>): Promise<T> => (insideIntake ? fn() : deps.deployer.intake(fn));
   try {
     // 展開したファイルとビルドでメモリを多く使うので、ほかの大きなデプロイと 1 つずつにする
-    return await deps.deployer.intake(async () => {
+    return await runIntake(async () => {
       const files = decodeInputFiles(args, deps.config.maxUploadBytes);
       const prepared = prepareSiteFiles(name, files);
       const message = `MCP からデプロイ（${prepared.count} ファイル${prepared.hasConfig ? "" : "・静的サイト"}）`;
@@ -312,6 +314,7 @@ async function createAndDeploySite(
   user: User,
   access: { sites: string[] | null },
   args: ToolArgs,
+  insideIntake: boolean,
 ): Promise<ToolResult> {
   if (access.sites !== null) return { ok: false, error: "サイトの作成は管理者のトークンだけができます" };
   let name: string;
@@ -336,8 +339,9 @@ async function createAndDeploySite(
       })
       .catch((err) => console.error(`[mcp] 作成したサイト ${name} を片付けられませんでした:`, err));
   };
+  const runIntake = <T>(fn: () => Promise<T>): Promise<T> => (insideIntake ? fn() : deps.deployer.intake(fn));
   try {
-    return await deps.deployer.intake(async () => {
+    return await runIntake(async () => {
       const files = decodeInputFiles(args, deps.config.maxUploadBytes);
       if (!isAdminToken(deps, token)) return { ok: false, error: "サイトの作成は管理者のトークンだけができます" };
       if (deps.sites.has(name)) return { ok: false, error: alreadyExists };
@@ -400,6 +404,7 @@ export async function invokeTool(
   access: { sites: string[] | null },
   name: string,
   args: ToolArgs,
+  insideIntake = false,
 ): Promise<ToolResult | null> {
   try {
     switch (name) {
@@ -408,9 +413,9 @@ export async function invokeTool(
       case "create_site":
         return await createSite(deps, req, token, access, args);
       case "deploy_site":
-        return await deploySite(deps, req, token, user, access, args);
+        return await deploySite(deps, req, token, user, access, args, insideIntake);
       case "create_and_deploy_site":
-        return await createAndDeploySite(deps, req, token, user, access, args);
+        return await createAndDeploySite(deps, req, token, user, access, args, insideIntake);
       default:
         return null;
     }

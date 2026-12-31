@@ -200,6 +200,55 @@ test("3. MCP の tar.gz と files は全ファイル共通の先頭フォルダ�
   );
 });
 
+test("4. 大きな本文の受信は intake の中で 1 つずつ行い、小さな initialize は詰まらせない", async (t) => {
+  const app = await start(t);
+  const { sessionId } = await app.initialize();
+  const bigBody = `${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "ping" })}${" ".repeat(100 * 1024)}`;
+  const slow = slowRawPost(app.base, app.token, bigBody, sessionId);
+  try {
+    await sleep(150);
+    // 大きな本文の受信が intake を占めている間、ほかの intake は始まらない
+    let marker = false;
+    const markerDone = app.deployer.intake(async () => {
+      marker = true;
+    });
+    await sleep(100);
+    assert.equal(marker, false, "本文の受信中は intake が空かない");
+
+    const small = await app.post(app.token, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "small", version: "1" } },
+    });
+    assert.equal(small.status, 200, "小さな initialize は巨大な本文の送信を待たない");
+    await small.arrayBuffer();
+
+    const result = await slow.finish();
+    assert.equal(result.status, 200, result.body);
+    assert.deepEqual((JSON.parse(result.body) as RpcPayload).result, {});
+    await markerDone;
+    assert.equal(marker, true, "本文の受信が終わると intake が進む");
+  } finally {
+    slow.abort();
+  }
+});
+
+test("4. 大きな本文の tools/call は intake の中で処理されデッドロックしない", async (t) => {
+  const app = await start(t);
+  const { sessionId } = await app.initialize();
+  await app.callTool(app.token, sessionId, "create_site", { name: "mcp-large" });
+  const content = "x".repeat(100 * 1024);
+  const deployed = await app.callTool(app.token, sessionId, "deploy_site", {
+    site: "mcp-large",
+    files: [{ path: "index.html", content }],
+  });
+  assert.equal(deployed.isError, false, deployed.isError ? deployed.error : "");
+  assert.equal((await (await app.site("mcp-large.localhost")).text()).length, content.length);
+  const listed = await app.callTool(app.token, sessionId, "list_sites");
+  assert.equal(listed.isError, false);
+});
+
 test("5. 本文の受信後に権限をやり直し、待っている間に管理者でなくなったらサイトを作らない", async (t) => {
   const app = await start(t);
 

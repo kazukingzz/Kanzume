@@ -18,6 +18,7 @@ const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_SESSIONS_PER_USER = 1000;
+const SMALL_BODY_LIMIT = 64 * 1024;
 
 interface Session {
   id: string;
@@ -150,110 +151,116 @@ export function createMcpHandler(deps: McpDeps) {
     }
     if (!acceptsJson(req)) return sendJson(res, 406, { error: "Accept に application/json を含めてください" });
 
-    const body = await readBody(req, bodyLimit);
-    if (!body) return sendJson(res, 413, { error: `リクエストの本文が大きすぎます（ファイルは ${mib(deps.config.maxUploadBytes)} 以内）` });
-    const current = authenticate(req);
-    if (!current) return sendJson(res, 401, { error: "Token が違います" }, { "www-authenticate": 'Bearer realm="kanzume"' });
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(body.toString("utf8"));
-    } catch {
-      return sendRpcError(res, 400, null, -32700, "JSON を解析できません");
-    }
-    if (!isObject(parsed) || parsed.jsonrpc !== "2.0" || typeof parsed.method !== "string") {
-      const id = isObject(parsed) && (typeof parsed.id === "string" || typeof parsed.id === "number") ? parsed.id : null;
-      return sendRpcError(res, 400, id, -32600, "不正な JSON-RPC リクエストです");
-    }
-    const idPresent = Object.hasOwn(parsed, "id");
-    const rawId = parsed.id;
-    if (idPresent && !(rawId === null || typeof rawId === "string" || typeof rawId === "number")) {
-      return sendRpcError(res, 400, null, -32600, "id が不正です");
-    }
-    const id = idPresent ? (rawId as string | number | null) : null;
-    const rpcMethod = parsed.method;
-    const params = parsed.params;
-    if (params !== undefined && !isObject(params)) {
+    const dispatch = async (insideIntake: boolean) => {
+      const body = await readBody(req, bodyLimit);
+      if (!body) return sendJson(res, 413, { error: `リクエストの本文が大きすぎます（ファイルは ${mib(deps.config.maxUploadBytes)} 以内）` });
+      const current = authenticate(req);
+      if (!current) return sendJson(res, 401, { error: "Token が違います" }, { "www-authenticate": 'Bearer realm="kanzume"' });
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(body.toString("utf8"));
+      } catch {
+        return sendRpcError(res, 400, null, -32700, "JSON を解析できません");
+      }
+      if (!isObject(parsed) || parsed.jsonrpc !== "2.0" || typeof parsed.method !== "string") {
+        const id = isObject(parsed) && (typeof parsed.id === "string" || typeof parsed.id === "number") ? parsed.id : null;
+        return sendRpcError(res, 400, id, -32600, "不正な JSON-RPC リクエストです");
+      }
+      const idPresent = Object.hasOwn(parsed, "id");
+      const rawId = parsed.id;
+      if (idPresent && !(rawId === null || typeof rawId === "string" || typeof rawId === "number")) {
+        return sendRpcError(res, 400, null, -32600, "id が不正です");
+      }
+      const id = idPresent ? (rawId as string | number | null) : null;
+      const rpcMethod = parsed.method;
+      const params = parsed.params;
+      if (params !== undefined && !isObject(params)) {
+        if (!idPresent) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        return sendRpcError(res, 200, id, -32602, "params はオブジェクトにしてください");
+      }
+      const paramsObj = isObject(params) ? params : {};
+
+      // 通知（id なし）は応答を返さず 202 にする（notifications/initialized など）
       if (!idPresent) {
         res.writeHead(202);
         res.end();
         return;
       }
-      return sendRpcError(res, 200, id, -32602, "params はオブジェクトにしてください");
-    }
-    const paramsObj = isObject(params) ? params : {};
 
-    // 通知（id なし）は応答を返さず 202 にする（notifications/initialized など）
-    if (!idPresent) {
-      res.writeHead(202);
-      res.end();
-      return;
-    }
-
-    if (rpcMethod === "initialize") {
-      recordTokenUse(req, current.token);
-      const requested = typeof paramsObj.protocolVersion === "string" ? paramsObj.protocolVersion : "";
-      const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
-      pruneSessions(current.user.id);
-      const idValue = randomBytes(24).toString("base64url");
-      const now = Date.now();
-      sessions.set(idValue, {
-        id: idValue,
-        tokenHash: tokenHash(current.token),
-        userId: current.user.id,
-        protocolVersion,
-        lastSeen: now,
-      });
-      return sendRpcResult(
-        res,
-        id,
-        {
+      if (rpcMethod === "initialize") {
+        recordTokenUse(req, current.token);
+        const requested = typeof paramsObj.protocolVersion === "string" ? paramsObj.protocolVersion : "";
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
+        pruneSessions(current.user.id);
+        const idValue = randomBytes(24).toString("base64url");
+        const now = Date.now();
+        sessions.set(idValue, {
+          id: idValue,
+          tokenHash: tokenHash(current.token),
+          userId: current.user.id,
           protocolVersion,
-          capabilities: { tools: { listChanged: false } },
-          serverInfo: SERVER_INFO,
-          instructions: "Kanzume のサイト一覧・作成・デプロイを行う MCP サーバーです。ファイル群は deploy_site か create_and_deploy_site でデプロイできます。",
-        },
-        { "mcp-session-id": idValue },
-      );
-    }
-
-    const sid = headerValue(req, "mcp-session-id");
-    if (!sid) return sendRpcError(res, 400, id, -32000, "Mcp-Session-Id ヘッダーが必要です（initialize の応答で返った値を使ってください）");
-    const session = sessions.get(sid);
-    const hash = tokenHash(current.token);
-    if (!session || session.tokenHash !== hash) {
-      return sendRpcError(res, 404, id, -32001, "セッションが見つかりません。initialize からやり直してください");
-    }
-    if (Date.now() - session.lastSeen > SESSION_TTL_MS) {
-      sessions.delete(sid);
-      return sendRpcError(res, 404, id, -32001, "セッションの期限が切れました。initialize からやり直してください");
-    }
-    const versionHeader = headerValue(req, "mcp-protocol-version");
-    if (versionHeader && !SUPPORTED_PROTOCOL_VERSIONS.includes(versionHeader)) {
-      return sendRpcError(res, 400, id, -32000, `未対応の MCP プロトコルバージョンです: ${versionHeader}`);
-    }
-    session.lastSeen = Date.now();
-    sessions.delete(sid);
-    sessions.set(sid, session);
-
-    recordTokenUse(req, current.token);
-    try {
-      if (rpcMethod === "ping") return sendRpcResult(res, id, {});
-      if (rpcMethod === "tools/list") return sendRpcResult(res, id, { tools });
-      if (rpcMethod === "tools/call") {
-        const toolName = paramsObj.name;
-        if (typeof toolName !== "string" || !toolName) return sendRpcError(res, 200, id, -32602, "ツール名を指定してください");
-        const toolArgs = paramsObj.arguments;
-        if (toolArgs !== undefined && !isObject(toolArgs)) return sendRpcError(res, 200, id, -32602, "arguments はオブジェクトにしてください");
-        const result = await invokeTool(deps, req, current.token, current.user, current.access, toolName, isObject(toolArgs) ? toolArgs : {});
-        if (result === null) return sendRpcError(res, 200, id, -32602, `ツール ${toolName} はありません`);
-        if (!result.ok) return sendRpcResult(res, id, { content: [{ type: "text", text: result.error }], isError: true });
-        return sendRpcResult(res, id, { content: [{ type: "text", text: JSON.stringify(result.data) }] });
+          lastSeen: now,
+        });
+        return sendRpcResult(
+          res,
+          id,
+          {
+            protocolVersion,
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: SERVER_INFO,
+            instructions: "Kanzume のサイト一覧・作成・デプロイを行う MCP サーバーです。ファイル群は deploy_site か create_and_deploy_site でデプロイできます。",
+          },
+          { "mcp-session-id": idValue },
+        );
       }
-      return sendRpcError(res, 200, id, -32601, `メソッド ${rpcMethod} はありません`);
-    } catch (err) {
-      console.error("[mcp] リクエストの処理で例外:", err);
-      const message = err instanceof UserFacingError ? err.message : "サーバーでエラーが起きました";
-      return sendRpcError(res, 200, id, -32603, message);
-    }
+
+      const sid = headerValue(req, "mcp-session-id");
+      if (!sid) return sendRpcError(res, 400, id, -32000, "Mcp-Session-Id ヘッダーが必要です（initialize の応答で返った値を使ってください）");
+      const session = sessions.get(sid);
+      const hash = tokenHash(current.token);
+      if (!session || session.tokenHash !== hash) {
+        return sendRpcError(res, 404, id, -32001, "セッションが見つかりません。initialize からやり直してください");
+      }
+      if (Date.now() - session.lastSeen > SESSION_TTL_MS) {
+        sessions.delete(sid);
+        return sendRpcError(res, 404, id, -32001, "セッションの期限が切れました。initialize からやり直してください");
+      }
+      const versionHeader = headerValue(req, "mcp-protocol-version");
+      if (versionHeader && !SUPPORTED_PROTOCOL_VERSIONS.includes(versionHeader)) {
+        return sendRpcError(res, 400, id, -32000, `未対応の MCP プロトコルバージョンです: ${versionHeader}`);
+      }
+      session.lastSeen = Date.now();
+      sessions.delete(sid);
+      sessions.set(sid, session);
+
+      recordTokenUse(req, current.token);
+      try {
+        if (rpcMethod === "ping") return sendRpcResult(res, id, {});
+        if (rpcMethod === "tools/list") return sendRpcResult(res, id, { tools });
+        if (rpcMethod === "tools/call") {
+          const toolName = paramsObj.name;
+          if (typeof toolName !== "string" || !toolName) return sendRpcError(res, 200, id, -32602, "ツール名を指定してください");
+          const toolArgs = paramsObj.arguments;
+          if (toolArgs !== undefined && !isObject(toolArgs)) return sendRpcError(res, 200, id, -32602, "arguments はオブジェクトにしてください");
+          const result = await invokeTool(deps, req, current.token, current.user, current.access, toolName, isObject(toolArgs) ? toolArgs : {}, insideIntake);
+          if (result === null) return sendRpcError(res, 200, id, -32602, `ツール ${toolName} はありません`);
+          if (!result.ok) return sendRpcResult(res, id, { content: [{ type: "text", text: result.error }], isError: true });
+          return sendRpcResult(res, id, { content: [{ type: "text", text: JSON.stringify(result.data) }] });
+        }
+        return sendRpcError(res, 200, id, -32601, `メソッド ${rpcMethod} はありません`);
+      } catch (err) {
+        console.error("[mcp] リクエストの処理で例外:", err);
+        const message = err instanceof UserFacingError ? err.message : "サーバーでエラーが起きました";
+        return sendRpcError(res, 200, id, -32603, message);
+      }
+    };
+
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared <= SMALL_BODY_LIMIT) return dispatch(false);
+    return deps.deployer.intake(() => dispatch(true));
   };
 }
