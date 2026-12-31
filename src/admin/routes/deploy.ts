@@ -87,7 +87,7 @@ async function upload(ctx: Ctx) {
     const message = `ファイルをアップロード（${prepared.count} ファイル${prepared.hasConfig ? "" : "・静的サイト"}）`;
     // 同じサイトの git push とは 1 つずつ（コミット → デプロイ → ブランチを進める、の間に push を挟まない）
     const outcome = await deploySiteFiles(
-      { repos, deployer },
+      { repos, deployer, sites },
       { siteName: name, files: prepared.files, hasConfig: prepared.hasConfig, message, user, guard, byAdmin: ctx.isAdmin },
     );
     if (!outcome.ok) return fail(outcome.status, outcome.error);

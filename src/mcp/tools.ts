@@ -264,7 +264,7 @@ async function deploySite(
       const prepared = prepareSiteFiles(name, files);
       const message = `MCP からデプロイ（${prepared.count} ファイル${prepared.hasConfig ? "" : "・静的サイト"}）`;
       const outcome = await deploySiteFiles(
-        { repos: deps.repos, deployer: deps.deployer },
+        { repos: deps.repos, deployer: deps.deployer, sites: deps.sites },
         {
           siteName: name,
           files: prepared.files,
@@ -274,6 +274,7 @@ async function deploySite(
           user,
           guard,
           byAdmin,
+          confirm: args.confirm === true,
         },
       );
       if (!outcome.ok) return { ok: false, error: outcome.error };
@@ -329,7 +330,7 @@ async function createAndDeploySite(
       const prepared = prepareSiteFiles(name, files);
       const message = `MCP から作成してデプロイ（${prepared.count} ファイル${prepared.hasConfig ? "" : "・静的サイト"}）`;
       const outcome = await deploySiteFiles(
-        { repos: deps.repos, deployer: deps.deployer },
+        { repos: deps.repos, deployer: deps.deployer, sites: deps.sites },
         {
           siteName: name,
           files: prepared.files,

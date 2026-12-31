@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { tarGz } from "./helpers.ts";
+import { manifest, tarGz } from "./helpers.ts";
 import { startApp } from "./fixtures.ts";
 
 type RpcPayload = { jsonrpc: string; id: string | number | null; result?: any; error?: { code: number; message: string } };
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 async function start(t: TestContext, env: Record<string, string> = {}) {
   const app = await startApp(t, env);
@@ -164,4 +166,37 @@ test("3. MCP の tar.gz と files は全ファイル共通の先頭フォルダ�
     (await app.repos.tree("mcp-folder-files", "main")).map((f) => f.path),
     ["public/index.html", "wrangler.jsonc"],
   );
+});
+
+test("7. deploy_site は順番待ちの間に公開されたリリースを confirm なしで上書きしない", async (t) => {
+  const app = await start(t);
+  const { sessionId } = await app.initialize();
+  await app.callTool(app.token, sessionId, "create_site", { name: "waited" });
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const exclusive = app.deployer.exclusive("waited", () => held);
+  const pending = app.callTool(app.token, sessionId, "deploy_site", {
+    site: "waited",
+    files: [{ path: "index.html", content: "<h1>new</h1>" }],
+  });
+  await sleep(200);
+  const store = app.sites.get("waited")!;
+  const release0 = await store.createRelease(
+    manifest({
+      name: "waited",
+      main: null,
+      assets: { binding: null, htmlHandling: "auto-trailing-slash", notFoundHandling: "none", runWorkerFirst: false },
+    }),
+    [
+      { path: "wrangler.jsonc", data: Buffer.from(JSON.stringify({ name: "waited", compatibility_date: "2026-10-01", assets: { directory: "public" } })) },
+      { path: "assets/index.html", data: Buffer.from("existing") },
+    ],
+  );
+  await store.activate(release0);
+  release();
+  await exclusive;
+  const result = await pending;
+  assert.equal(result.isError, true);
+  assert.match(result.error, /confirm: true/);
+  assert.equal(await (await app.site("waited.localhost")).text(), "existing");
 });

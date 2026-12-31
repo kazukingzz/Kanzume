@@ -2,6 +2,7 @@
 import type { User } from "../admin/state.ts";
 import { mib } from "../errors.ts";
 import type { PendingCommit, Repos } from "../git/repos.ts";
+import type { Sites } from "../sites.ts";
 import type { UploadedFile } from "../store.ts";
 import { deployFromFiles } from "./build.ts";
 import { DeployLog, type Deployer, type DeployGuard } from "./deployer.ts";
@@ -10,6 +11,7 @@ import { CONFIG_FILES } from "./wrangler.ts";
 export interface SiteFilesDeps {
   repos: Repos;
   deployer: Deployer;
+  sites: Sites;
 }
 
 export const SKIP_UPLOAD_PATH = /(^|\/)(\.git|node_modules|__MACOSX)(\/|$)|(^|\/)\.DS_Store$/;
@@ -64,6 +66,8 @@ export interface DeploySiteFilesInput {
   user: User;
   guard: DeployGuard;
   byAdmin: boolean;
+  /** 管理画面のアップロードでは指定しない（画面側で確認済みなので、ここで断ると挙動が変わる） */
+  confirm?: boolean;
 }
 
 export type DeploySiteFilesOutcome =
@@ -75,12 +79,15 @@ export type DeploySiteFilesOutcome =
  * 同じサイトの git push とは 1 つずつにする（コミット → デプロイ → ブランチを進める、の間に push を挟まない）
  */
 export function deploySiteFiles(deps: SiteFilesDeps, input: DeploySiteFilesInput): Promise<DeploySiteFilesOutcome> {
-  const { repos, deployer } = deps;
+  const { repos, deployer, sites } = deps;
   const { siteName, files, hasConfig, message, user, guard, byAdmin } = input;
+  const overwriteError = `サイト ${siteName} には公開中のリリースがあります。置き換えるには confirm: true を指定してください`;
   return deployer.exclusive(siteName, async () => {
     // 本文を受け取る間・順番を待っている間に権限がなくなっていたら、コミットも作らない
     const access = deployer.checkAccess(guard, siteName);
     if (!access.ok) return { ok: false, status: 403, error: access.error };
+    // 受け付け時の確認だけでは、順番待ちの間に公開されたリリースを上書きしてしまう
+    if (input.confirm === false && sites.deployed(siteName)) return { ok: false, status: 409, error: overwriteError };
 
     // 手元にファイルがなくなっても clone で取り出せるように、サイトのリポジトリのコミットにする。
     // 取り込むのはデプロイに成功してから（リポジトリの先頭と動いているものをそろえる）
@@ -99,6 +106,10 @@ export function deploySiteFiles(deps: SiteFilesDeps, input: DeploySiteFilesInput
     const discard = async () => {
       if (commit) await repos.discardCommit(commit).catch(() => {});
     };
+    if (input.confirm === false && sites.deployed(siteName)) {
+      await discard();
+      return { ok: false, status: 409, error: overwriteError };
+    }
     const result = await deployFromFiles(files, deployer, {
       source,
       log: new DeployLog(siteName),
