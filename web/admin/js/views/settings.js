@@ -150,6 +150,7 @@ export async function viewSettings(main) {
       ),
       h("section", { class: "card" }, h("h2", { text: "参加しているサイト" }), mySites),
       personalTokensCard(),
+      mcpConnectionsCard(),
       h(
         "section",
         { class: "card" },
@@ -253,6 +254,62 @@ export function personalTokensCard() {
     ),
     error,
     issued,
+    list,
+  );
+}
+
+/** ブラウザで許可した MCP クライアントの接続 */
+export function mcpConnectionsCard() {
+  const list = h("div", { class: "list token-list" });
+  const error = h("div", { class: "error" });
+  const render = (connections) => {
+    fill(
+      list,
+      ...connections.map((c) =>
+        h(
+          "div",
+          { class: "list-item" },
+          h(
+            "div",
+            { class: "list-row static" },
+            h("span", { class: "status neutral", text: "接続中" }),
+            h(
+              "div",
+              { class: "grow" },
+              h("div", { class: "title", text: c.clientName }),
+              h("div", {
+                class: "sub",
+                text: `許可 ${fmtDate(c.createdAt)} · 最終使用 ${c.lastUsedAt ? fmtDate(c.lastUsedAt) : "未使用"}`,
+              }),
+            ),
+            armed(h("button", { class: "danger" }), "取り消す", "もう一度押すと取り消す", async () => {
+              try {
+                await api(`/oauth-connections/${encodeURIComponent(c.id)}`, { method: "DELETE" });
+                load();
+              } catch (err) {
+                error.textContent = err.message;
+              }
+            }),
+          ),
+        ),
+      ),
+    );
+    if (!connections.length) list.append(h("div", { class: "empty", text: "許可した接続はありません" }));
+  };
+  const load = () =>
+    api("/oauth-connections")
+      .then(({ connections }) => render(connections))
+      .catch((err) => (error.textContent = err.message));
+  load();
+  return h(
+    "section",
+    { class: "card" },
+    h("h2", { text: "MCP の接続" }),
+    h("p", {
+      class: "muted",
+      text: "ブラウザでログインして許可した MCP クライアントの接続です。権限は許可したときの値ではなく、今のあなたの権限に従います。使わなくなった接続は取り消してください。",
+    }),
+    error,
     list,
   );
 }

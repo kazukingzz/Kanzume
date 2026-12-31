@@ -1,7 +1,7 @@
 /** ログイン（パスキーの登録・サインイン）・ログアウト・招待リンクの確認 */
 import { randomBytes } from "node:crypto";
 import { UserFacingError } from "../../errors.ts";
-import { ADMIN_PATH, audit, type Ctx, fail, reply, type Route } from "../context.ts";
+import { audit, type Ctx, fail, reply, type Route } from "../context.ts";
 import { allowCredentialsFor, describeDevice, discoverableOf, providerName } from "../passkeys.ts";
 import { type ChallengePurpose, SESSION_COOKIE, SESSION_COOKIE_MAX_AGE, sessionCookieName } from "../session.ts";
 import { normalizeName, safeEqual, type User } from "../state.ts";
@@ -15,11 +15,12 @@ const INVALID_INVITE = "招待リンクが無効です（使用済み・期限�
  */
 const webauthn = () => import("@simplewebauthn/server");
 
-// https の __Host- は Path=/ が必須。ルートのサイトの Worker にも送られるが、router.ts がサイトに渡す前に外す
+// https の __Host- は Path=/ が必須。http でも MCP の OAuth の許可画面（/_mcp/oauth/authorize）にセッションを送るため Path=/ にする。
+// ルートのサイトの Worker にも送られるが、router.ts がサイトに渡す前に外す
 const sessionCookie = (origin: string, value: string, maxAge: number) =>
   origin.startsWith("https:")
     ? `${sessionCookieName(origin)}=${value}; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=${maxAge}`
-    : `${SESSION_COOKIE}=${value}; Path=${ADMIN_PATH}; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`;
+    : `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`;
 
 /** セッションを作り、Cookie を付けて返す。管理者なら、このホストを覚える（このホストのラベルをサイトに取らせない） */
 async function login(ctx: Ctx, userId: string) {

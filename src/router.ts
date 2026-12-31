@@ -15,6 +15,7 @@ import { siteDataSignature } from "./backup/data-watch.ts";
 import { MANAGED_PATHS, resolveManagedFile } from "./managed-files.ts";
 import { SITE_SESSION_COOKIE, type SiteAuth, siteRpId } from "./site-auth.ts";
 import { HOST_SESSION_COOKIE, SESSION_COOKIE } from "./admin/session.ts";
+import { isOAuthEndpointPath, isOAuthMetadataPath, MCP_PATH } from "./mcp/constants.ts";
 
 interface Deps {
   config: Config;
@@ -24,6 +25,8 @@ interface Deps {
   handleAdmin(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void>;
   handleDeploy(req: IncomingMessage, res: ServerResponse): Promise<void>;
   handleReport(req: IncomingMessage, res: ServerResponse): Promise<void>;
+  handleMcp(req: IncomingMessage, res: ServerResponse): Promise<void>;
+  handleOAuth(req: IncomingMessage, res: ServerResponse, pathname: string, search: string): Promise<boolean>;
   handleGit(req: IncomingMessage, res: ServerResponse, pathname: string, search: string): Promise<void>;
   handleHook(req: IncomingMessage, res: ServerResponse): Promise<void>;
   observability: Observability;
@@ -95,6 +98,8 @@ export function createRouter({
   handleAdmin,
   handleDeploy,
   handleReport,
+  handleMcp,
+  handleOAuth,
   handleGit,
   handleHook,
   observability,
@@ -203,6 +208,20 @@ export function createRouter({
     // デプロイと git はトークンを受け取るので、どのホストでも Kanzume が受ける（サイトの Worker に Authorization を渡さない）
     if (pathname === "/_api/deploy") return handleDeploy(req, res);
     if (pathname === "/_api/deploy/report") return handleReport(req, res);
+    if (isOAuthMetadataPath(pathname) || isOAuthEndpointPath(pathname)) {
+      const rootHost = configuredRootHost(config.origin, state.domain);
+      const host = requestHost(req);
+      const match = matchHost(host, (label) => sites.resolve(label), rootHost);
+      // サイトの Worker が自分で OAuth を持つ場合（/.well-known/ や /oauth など）の邪魔をしない。
+      // ただし /_mcp の下は Kanzume のものなので、サイトのホストでも Worker には渡さない
+      if (match.kind !== "site") {
+        if (await handleOAuth(req, res, pathname, search)) return;
+        if (isOAuthEndpointPath(pathname)) return sendText(res, 404, "Not Found");
+      } else if (isOAuthEndpointPath(pathname)) {
+        return sendText(res, 404, "Not Found");
+      }
+    }
+    if (pathname === MCP_PATH || pathname.startsWith(`${MCP_PATH}/`)) return handleMcp(req, res);
     if (pathname.startsWith(`${GIT_PATH}/`)) return handleGit(req, res, pathname, search);
 
     const isAdmin = pathname === ADMIN_PATH || pathname.startsWith(`${ADMIN_PATH}/`);

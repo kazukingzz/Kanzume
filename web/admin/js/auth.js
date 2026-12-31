@@ -57,6 +57,21 @@ export function credentialJSON(cred) {
 
 setUnauthorizedHandler(() => showAuth("login"));
 
+/** ログインのあとに戻る先。同じオリジンの MCP の許可画面だけを許す（オープンリダイレクトを作らない） */
+export function redirectToNext() {
+  const next = new URLSearchParams(location.search).get("next");
+  if (!next?.startsWith("/") || next.startsWith("//") || next.includes("\\")) return false;
+  let url;
+  try {
+    url = new URL(next, location.origin);
+  } catch {
+    return false;
+  }
+  if (url.origin !== location.origin || url.pathname !== "/_mcp/oauth/authorize") return false;
+  location.replace(`${url.pathname}${url.search}`);
+  return true;
+}
+
 export function showAuth(view) {
   clearTimers();
   $("app").hidden = true;
@@ -81,6 +96,7 @@ $("register").addEventListener("click", async () => {
     if (!$("setup-domain-field").hidden) {
       await api("/domain", { method: "POST", body: JSON.stringify({ domain: $("setup-domain").value.trim() }) }).catch((err) => (domainError = err));
     }
+    if (redirectToNext()) return;
     await enterApp();
     if (domainError) {
       go("#/admin");
@@ -190,6 +206,7 @@ $("signin").addEventListener("click", async () => {
     const options = await api("/login/options", { method: "POST", body: "{}" });
     const cred = await navigator.credentials.get({ publicKey: requestOptions(options) });
     await api("/login/verify", { method: "POST", body: JSON.stringify({ response: credentialJSON(cred) }) });
+    if (redirectToNext()) return;
     await enterApp();
   } catch (err) {
     $("login-error").textContent = err.message;

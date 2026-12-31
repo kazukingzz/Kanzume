@@ -115,6 +115,24 @@ export const meRoutes: Route[] = [
     },
   },
   {
+    // ブラウザで許可した MCP クライアントの接続
+    method: "GET",
+    path: "/api/oauth-connections",
+    auth: "user",
+    handle: (ctx) => ({ connections: ctx.deps.state.oauthConnectionsOf(userOf(ctx).id) }),
+  },
+  {
+    method: "DELETE",
+    path: "/api/oauth-connections/:id",
+    auth: "user",
+    handle: async (ctx) => {
+      const removed = await ctx.deps.state.revokeOAuthConnection(userOf(ctx).id, ctx.params.id);
+      if (!removed) return fail(404, "接続が見つかりません");
+      audit(ctx, { type: "oauth.revoke", target: `oauth:${removed.id}`, detail: { client: removed.clientName } });
+      return { ok: true };
+    },
+  },
+  {
     // ログイン中に招待リンクを開いたとき: 自分をそのサイトのメンバーにする
     method: "POST",
     path: "/api/invite/accept",

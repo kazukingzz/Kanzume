@@ -18,6 +18,9 @@ export const EVENT_TYPES = {
   "token.create": "API トークン発行",
   "token.remove": "API トークン削除",
   "token.use": "API トークンでのアクセス",
+  "oauth.connect": "MCP の接続を許可",
+  "oauth.revoke": "MCP の接続を取り消し",
+  "oauth.token.reuse": "MCP の更新トークン使い回し",
   "setup_token.mismatch": "セットアップトークン不一致",
   "git.push": "Git push",
   deploy: "デプロイ",
@@ -87,6 +90,8 @@ const ALWAYS_ALERT: Partial<Record<EventType, string>> = {
   "user.add": "ユーザーが追加されました",
   "invite.create": "招待が発行されました",
   "token.create": "API トークンが発行されました",
+  "oauth.connect": "MCP の接続が許可されました",
+  "oauth.token.reuse": "MCP の更新用トークンが使い回されました",
   "site.login_exceptions": "サイトのログイン例外パスが変更されました",
 };
 

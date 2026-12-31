@@ -1,4 +1,4 @@
-import { inviteToken, showAuth, showInvite } from "./auth.js";
+import { inviteToken, redirectToNext, showAuth, showInvite } from "./auth.js";
 import { api } from "./core/api.js";
 import { $ } from "./core/dom.js";
 import { enterApp } from "./shell.js";
@@ -8,8 +8,10 @@ import { enterApp } from "./shell.js";
 (async () => {
   try {
     const s = await api("/state");
-    if (s.authenticated) await enterApp();
-    else {
+    if (s.authenticated) {
+      if (redirectToNext()) return;
+      await enterApp();
+    } else {
       $("setup-domain-field").hidden = !!s.domainFromEnv;
       $("setup-domain").value = location.host;
       const token = inviteToken();

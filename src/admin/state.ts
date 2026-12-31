@@ -77,10 +77,53 @@ export interface UserToken {
   expiresAt: string | null;
 }
 
+/** MCP クライアントに許可した接続。権限（ロール・サイト）は保存せず、使うたびに今のユーザーから求める */
+export interface OAuthConnection {
+  id: string;
+  userId: string;
+  clientId: string;
+  clientName: string;
+  /** このトークンの対象。`<origin>/_mcp` に結びつける */
+  resource: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  accessTokens: { hash: string; expiresAt: number }[];
+  refreshHash: string;
+  refreshExpiresAt: number;
+  /** 入れ替え前の更新用トークンのハッシュ。使い回しを検知するために残す */
+  usedRefreshHashes: { hash: string; expiresAt: number }[];
+}
+
+export interface OAuthConnectionSummary {
+  id: string;
+  clientName: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface OAuthConnectionInput {
+  userId: string;
+  clientId: string;
+  clientName: string;
+  resource: string;
+  accessToken: string;
+  accessExpiresAt: number;
+  refreshToken: string;
+  refreshExpiresAt: number;
+}
+
+/** ユーザーの今の権限から、扱えるサイトを求める（管理者はすべて） */
+export function accessForUser(user: User): { sites: string[] | null } {
+  return user.role === "admin" ? { sites: null } : { sites: [...user.sites] };
+}
+
 interface StateFile {
   userId: string;
   credentials: StoredCredential[];
   userTokens?: UserToken[];
+  /** 個人トークン以外の OAuth クライアント登録の署名と、許可画面の CSRF に使う秘密 */
+  oauthSecret?: string;
+  oauthConnections?: OAuthConnection[];
   /** ルートドメイン（例: example.com）。サイトは <name>.<domain> で配信する。未設定なら管理画面を開いたホストを使う */
   domain?: string;
   users?: User[];
@@ -112,7 +155,9 @@ interface StoredFile extends StateFile {
 }
 
 const hashSession = (id: string) => createHash("sha256").update(id).digest("hex");
+const hashToken = (token: string) => createHash("sha256").update(token).digest("hex");
 const SESSION_IDLE_MS = SESSION_COOKIE_MAX_AGE * 1000;
+const MAX_ACCESS_TOKENS_PER_CONNECTION = 32;
 const TOUCH_SAVE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 export class DomainError extends UserFacingError {}
@@ -168,7 +213,14 @@ export class AdminState {
     }
     if (!stored) {
       const userId = randomBytes(16).toString("base64url");
-      this.#state = { userId, credentials: [], users: [this.#newAdmin(userId)], invites: [] };
+      this.#state = {
+        userId,
+        credentials: [],
+        users: [this.#newAdmin(userId)],
+        invites: [],
+        oauthSecret: randomBytes(32).toString("base64url"),
+        oauthConnections: [],
+      };
       await this.#save();
       return;
     }
@@ -189,6 +241,11 @@ export class AdminState {
     }
     this.#state.invites ??= [];
     this.#state.userTokens ??= [];
+    this.#state.oauthConnections ??= [];
+    if (!this.#state.oauthSecret) {
+      this.#state.oauthSecret = randomBytes(32).toString("base64url");
+      migrated = true;
+    }
     // サイト・リポジトリごとのトークンと、全体の Token（とチーム ID）はやめた（個人トークンに置き換え）
     for (const key of ["repoTokens", "deployToken", "teamId"]) {
       if (key in this.#state) {
@@ -216,7 +273,7 @@ export class AdminState {
         if (session && typeof session.lastSeen === "number" && this.user(session.userId)) this.#sessions.set(hash, session);
       }
     }
-    const pruned = this.#prune(Date.now());
+    const pruned = this.#prune(Date.now()) || this.#pruneOAuth(Date.now());
     if (pruned || migrated) await this.#save();
   }
 
@@ -250,6 +307,35 @@ export class AdminState {
         pruned = true;
       }
     }
+    return pruned;
+  }
+
+  #pruneOAuth(now: number): boolean {
+    let pruned = false;
+    const kept: OAuthConnection[] = [];
+    for (const connection of this.#state.oauthConnections ?? []) {
+      if (!this.user(connection.userId)) {
+        pruned = true;
+        continue;
+      }
+      const tokens = connection.accessTokens.filter((t) => t.expiresAt > now);
+      if (tokens.length !== connection.accessTokens.length) {
+        connection.accessTokens = tokens;
+        pruned = true;
+      }
+      const used = connection.usedRefreshHashes.filter((t) => t.expiresAt > now);
+      if (used.length !== connection.usedRefreshHashes.length) {
+        connection.usedRefreshHashes = used;
+        pruned = true;
+      }
+      if (connection.refreshExpiresAt <= now && connection.accessTokens.length === 0) {
+        pruned = true;
+        continue;
+      }
+      kept.push(connection);
+    }
+    if (kept.length !== (this.#state.oauthConnections ?? []).length) pruned = true;
+    this.#state.oauthConnections = kept;
     return pruned;
   }
 
@@ -397,6 +483,135 @@ export class AdminState {
     return !!access && (access.sites === null || access.sites.includes(repo));
   }
 
+  // ---------- MCP の OAuth ----------
+
+  get oauthSecret(): string {
+    return this.#state.oauthSecret!;
+  }
+
+  /** ユーザーが許可した MCP の接続。期限切れのトークンは返さない */
+  oauthConnectionsOf(userId: string): OAuthConnectionSummary[] {
+    const now = Date.now();
+    return (this.#state.oauthConnections ?? [])
+      .filter((c) => c.userId === userId && (c.refreshExpiresAt > now || c.accessTokens.some((t) => t.expiresAt > now)))
+      .map((c) => ({ id: c.id, clientName: c.clientName, createdAt: c.createdAt, lastUsedAt: c.lastUsedAt }));
+  }
+
+  async addOAuthConnection(id: string, input: OAuthConnectionInput): Promise<void> {
+    if (!this.user(input.userId)) throw new UserError("ユーザーが見つかりません");
+    const now = Date.now();
+    this.#pruneOAuth(now);
+    const connection: OAuthConnection = {
+      id,
+      userId: input.userId,
+      clientId: input.clientId,
+      clientName: input.clientName,
+      resource: input.resource,
+      createdAt: new Date(now).toISOString(),
+      lastUsedAt: null,
+      accessTokens: [{ hash: hashToken(input.accessToken), expiresAt: input.accessExpiresAt }],
+      refreshHash: hashToken(input.refreshToken),
+      refreshExpiresAt: input.refreshExpiresAt,
+      usedRefreshHashes: [],
+    };
+    this.#state.oauthConnections = [...(this.#state.oauthConnections ?? []), connection];
+    await this.#save();
+  }
+
+  /** OAuth のアクセストークンと、その接続の今のユーザー・権限。使うたびに今のユーザーから権限を求める */
+  oauthAccess(token: string): { user: User; access: { sites: string[] | null }; connection: OAuthConnection } | null {
+    if (!token) return null;
+    const hash = hashToken(token);
+    const now = Date.now();
+    for (const connection of this.#state.oauthConnections ?? []) {
+      const tokenInfo = connection.accessTokens.find((t) => t.expiresAt > now && safeEqual(t.hash, hash));
+      if (!tokenInfo) continue;
+      const user = this.user(connection.userId);
+      if (!user) return null;
+      const before = connection.lastUsedAt ? Date.parse(connection.lastUsedAt) : 0;
+      connection.lastUsedAt = new Date(now).toISOString();
+      // 使うたびに書き直すと重いので、最後に保存してから 1 分以上たったときだけ保存する（画面には今の時刻を返す）
+      if (now - before > 60_000) void this.#save({ backup: false }).catch((err) => console.error("[kanzume] 接続の最終利用時刻を保存できません:", err));
+      return { user, access: accessForUser(user), connection };
+    }
+    return null;
+  }
+
+  /** 更新用トークンを探す。入れ替え前のものなら reused を返す（使い回しの検知用） */
+  oauthRefreshLookup(token: string): { kind: "current" | "reused"; connection: OAuthConnection; user: User | null } | null {
+    if (!token) return null;
+    const hash = hashToken(token);
+    const now = Date.now();
+    for (const connection of this.#state.oauthConnections ?? []) {
+      if (connection.refreshExpiresAt > now && safeEqual(connection.refreshHash, hash)) {
+        return { kind: "current", connection, user: this.user(connection.userId) ?? null };
+      }
+      if (connection.usedRefreshHashes.some((t) => t.expiresAt > now && safeEqual(t.hash, hash))) {
+        return { kind: "reused", connection, user: this.user(connection.userId) ?? null };
+      }
+    }
+    return null;
+  }
+
+  /** 更新用トークンを入れ替え、新しいアクセストークンを足す。入れ替え前のものは使い回し検知のため残す */
+  async rotateOAuthRefresh(
+    oldToken: string,
+    newAccessToken: string,
+    newRefreshToken: string,
+    accessExpiresAt: number,
+    refreshExpiresAt: number,
+  ): Promise<OAuthConnection | null> {
+    const now = Date.now();
+    const oldHash = hashToken(oldToken);
+    const connection = (this.#state.oauthConnections ?? []).find((c) => c.refreshExpiresAt > now && safeEqual(c.refreshHash, oldHash));
+    if (!connection || !this.user(connection.userId)) return null;
+    connection.usedRefreshHashes = connection.usedRefreshHashes
+      .filter((t) => t.expiresAt > now)
+      .concat({ hash: connection.refreshHash, expiresAt: refreshExpiresAt });
+    connection.refreshHash = hashToken(newRefreshToken);
+    connection.refreshExpiresAt = refreshExpiresAt;
+    connection.accessTokens = connection.accessTokens.filter((t) => t.expiresAt > now);
+    connection.accessTokens.push({ hash: hashToken(newAccessToken), expiresAt: accessExpiresAt });
+    if (connection.accessTokens.length > MAX_ACCESS_TOKENS_PER_CONNECTION) {
+      connection.accessTokens = connection.accessTokens.slice(-MAX_ACCESS_TOKENS_PER_CONNECTION);
+    }
+    await this.#save();
+    return connection;
+  }
+
+  async revokeOAuthConnection(userId: string, id: string): Promise<OAuthConnection | null> {
+    const before = this.#state.oauthConnections ?? [];
+    const found = before.find((c) => c.userId === userId && c.id === id) ?? null;
+    if (!found) return null;
+    this.#state.oauthConnections = before.filter((c) => c !== found);
+    await this.#save();
+    return found;
+  }
+
+  async revokeOAuthConnectionById(id: string): Promise<OAuthConnection | null> {
+    const before = this.#state.oauthConnections ?? [];
+    const found = before.find((c) => c.id === id) ?? null;
+    if (!found) return null;
+    this.#state.oauthConnections = before.filter((c) => c !== found);
+    await this.#save();
+    return found;
+  }
+
+  /** /_mcp で使える認証。個人トークンか OAuth のアクセストークン */
+  mcpCredential(
+    token: string,
+  ):
+    | { kind: "token"; user: User; access: { sites: string[] | null } }
+    | { kind: "oauth"; user: User; access: { sites: string[] | null }; connection: OAuthConnection }
+    | null {
+    if (!token) return null;
+    const personal = this.findUserToken(token);
+    if (personal) return { kind: "token", user: personal.user, access: accessForUser(personal.user) };
+    const oauth = this.oauthAccess(token);
+    if (oauth) return { kind: "oauth", ...oauth };
+    return null;
+  }
+
   /**
    * パスキーを足す。ID はすべてのユーザーで重ならないようにする（ログインは ID だけで引くので、ほかの人のパスキーと同じ ID を
    * 登録できると、削除・名前の変更・ログインで取り違える）。持ち主がもういなければ足さない
@@ -540,6 +755,7 @@ export class AdminState {
     this.#state.users = this.users.filter((u) => u.id !== id);
     this.#state.credentials = this.#state.credentials.filter((c) => c.userId !== id);
     this.#state.userTokens = (this.#state.userTokens ?? []).filter((t) => t.userId !== id);
+    this.#state.oauthConnections = (this.#state.oauthConnections ?? []).filter((c) => c.userId !== id);
     for (const [hash, s] of this.#sessions) if (s.userId === id) this.#sessions.delete(hash);
     await this.#save();
   }

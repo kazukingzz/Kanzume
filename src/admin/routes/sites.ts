@@ -1,4 +1,5 @@
 /** サイトの一覧・追加・設定・メンバーと招待・削除・デプロイの履歴 */
+import { removeSiteData } from "../../deploy/site-cleanup.ts";
 import { siteOrigin } from "../../http.ts";
 import { normalizeSiteName, SITE_BACKUP_MAX_MINUTES, SITE_BACKUP_MIN_MINUTES, type SettingsPatch } from "../../sites.ts";
 import { PROJECT_NAME } from "../../store.ts";
@@ -249,19 +250,10 @@ export const siteRoutes: Route[] = [
     path: "/api/sites/:site",
     auth: "site",
     handle: async (ctx) => {
-      const { deployer, runtime, state, sites, repos, history, observability } = ctx.deps;
+      const { deployer } = ctx.deps;
       const { name, store } = ctx.site;
       // 進行中のデプロイ（アップロード・git push）が終わるのを待ってから消す（消したあとにリリースを書かせない）
-      await deployer.exclusive(name, async () => {
-        // 処理中のリクエストも待たずに止める（消したあとに Worker が KV / R2 を書いて、ディレクトリを作り直さないように）
-        runtime.evict(store.siteDir, { now: true });
-        await state.removeSiteAccess(name);
-        await sites.remove(name);
-        // リポジトリはサイトに属するので一緒に消す（残すと次の起動で空のサイトとして戻ってくる）
-        await repos.remove(name);
-        history.clear(name);
-        observability.clear(name);
-      });
+      await deployer.exclusive(name, () => removeSiteData(ctx.deps, name, store));
       return { ok: true };
     },
   },
