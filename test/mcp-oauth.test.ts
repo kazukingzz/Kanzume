@@ -1257,3 +1257,157 @@ test("httpsGetPinned は 200 以外の応答を読み続けずに閉じ、証明
   for (let i = 0; i < 50 && !closed; i++) await sleep(20);
   assert.equal(closed, true, "200 以外の応答は読み続けず接続を閉じる");
 });
+
+const DELAYED_CIMD = "https://client.example/oauth/delayed.json";
+function cimdResponse(clientId = DELAYED_CIMD, name = "待つクライアント"): Response {
+  return new Response(JSON.stringify({ client_id: clientId, client_name: name, redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }), {
+    status: 200,
+    headers: { "content-type": "application/json", "cache-control": "no-store" },
+  });
+}
+function deferredResponse() {
+  let resolve!: (value: Response) => void;
+  const promise = new Promise<Response>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+async function waitForPending(pending: { resolve: (value: Response) => void }[]) {
+  for (let i = 0; i < 100 && pending.length === 0; i++) await sleep(10);
+  assert.equal(pending.length, 1, "CIMD の取得が始まっている");
+}
+
+test("GET の許可画面は取得を待つ間のセッションを見直し、切れていればログインへ戻す", async (t) => {
+  const pending: { resolve: (value: Response) => void }[] = [];
+  const oauthFetch: typeof fetch = async () => {
+    const d = deferredResponse();
+    pending.push(d);
+    return d.promise;
+  };
+  const app = await setup(t, {}, { oauthFetch });
+  const query = authorizeQuery(DELAYED_CIMD, pkce().challenge);
+  const pendingResponse = app.request(`/_mcp/oauth/authorize${query}`, { headers: { cookie: app.cookie } });
+  await waitForPending(pending);
+  const sessionId = app.cookie.slice("kanzume_session=".length);
+  await app.state.removeSession(sessionId);
+  pending[0].resolve(cimdResponse());
+  const res = await pendingResponse;
+  assert.equal(res.status, 302);
+  assert.match(res.headers.get("location") ?? "", /\/_admin\/kanzume\?next=/);
+});
+
+test("GET の許可画面は取得を待ったあとのセッションで表示する", async (t) => {
+  const pending: { resolve: (value: Response) => void }[] = [];
+  const oauthFetch: typeof fetch = async () => {
+    const d = deferredResponse();
+    pending.push(d);
+    return d.promise;
+  };
+  const app = await setup(t, {}, { oauthFetch });
+  const other = await app.state.createUser("後の担当者", "member", []);
+  const original = app.state.sessionUser.bind(app.state);
+  let switched = false;
+  app.state.sessionUser = (id, options) => (switched ? other : original(id, options));
+  try {
+    const query = authorizeQuery(DELAYED_CIMD, pkce().challenge);
+    const pendingResponse = app.request(`/_mcp/oauth/authorize${query}`, { headers: { cookie: app.cookie } });
+    await waitForPending(pending);
+    switched = true;
+    pending[0].resolve(cimdResponse());
+    const res = await pendingResponse;
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /後の担当者/);
+    assert.match(html, /参加しているサイトはありません/);
+    assert.doesNotMatch(html, /すべてのサイト/);
+  } finally {
+    app.state.sessionUser = original;
+  }
+});
+
+test("POST の許可は取得を待つ間にログアウト・ユーザー削除・別のユーザーに変わったらコードを出さない", async (t) => {
+  const create = async (member: boolean) => {
+    const pending: { resolve: (value: Response) => void }[] = [];
+    let immediate = true;
+    const oauthFetch: typeof fetch = async () => {
+      if (immediate) return cimdResponse();
+      const d = deferredResponse();
+      pending.push(d);
+      return d.promise;
+    };
+    const app = await setup(t, {}, { oauthFetch });
+    let cookie = app.cookie;
+    let userId = app.state.setupUserId;
+    if (member) {
+      const user = await app.state.createUser("消す人", "member", []);
+      userId = user.id;
+      cookie = `kanzume_session=${await app.state.createSession(user.id)}`;
+    }
+    return {
+      app,
+      pending,
+      setDeferred: () => {
+        immediate = false;
+      },
+      cookie,
+      sessionId: cookie.slice("kanzume_session=".length),
+      userId,
+    };
+  };
+  const startPost = async (ctx: Awaited<ReturnType<typeof create>>) => {
+    const pk = pkce();
+    const query = authorizeQuery(DELAYED_CIMD, pk.challenge);
+    const page = await ctx.app.request(`/_mcp/oauth/authorize${query}`, { headers: { cookie: ctx.cookie } });
+    assert.equal(page.status, 200);
+    const form = hiddenFields(await page.text());
+    form.set("decision", "allow");
+    ctx.setDeferred();
+    const pendingResponse = ctx.app.request("/_mcp/oauth/authorize", {
+      method: "POST",
+      headers: { cookie: ctx.cookie, origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+    });
+    for (let i = 0; i < 100 && ctx.pending.length === 0; i++) await sleep(10);
+    assert.equal(ctx.pending.length, 1);
+    return { pendingResponse, verifier: pk.verifier };
+  };
+
+  // ログアウト
+  {
+    const ctx = await create(false);
+    const { pendingResponse } = await startPost(ctx);
+    await ctx.app.state.removeSession(ctx.sessionId);
+    ctx.pending[0].resolve(cimdResponse());
+    const res = await pendingResponse;
+    assert.equal(res.status, 401);
+    assert.equal(res.headers.get("location"), null);
+  }
+
+  // ユーザー削除
+  {
+    const ctx = await create(true);
+    const { pendingResponse } = await startPost(ctx);
+    await ctx.app.state.removeUser(ctx.userId);
+    ctx.pending[0].resolve(cimdResponse());
+    const res = await pendingResponse;
+    assert.equal(res.status, 401);
+    assert.equal(res.headers.get("location"), null);
+  }
+
+  // 別のユーザーに変わっていた
+  {
+    const ctx = await create(false);
+    const { pendingResponse } = await startPost(ctx);
+    const other = await ctx.app.state.createUser("別の管理者", "admin");
+    const original = ctx.app.state.sessionUser.bind(ctx.app.state);
+    ctx.app.state.sessionUser = () => other;
+    try {
+      ctx.pending[0].resolve(cimdResponse());
+      const res = await pendingResponse;
+      assert.equal(res.status, 401);
+      assert.equal(res.headers.get("location"), null);
+    } finally {
+      ctx.app.state.sessionUser = original;
+    }
+  }
+});

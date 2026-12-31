@@ -578,6 +578,12 @@ export function createOAuthHandler(deps: OAuthDeps) {
     return found ? { id: found.id, user: found.value } : null;
   };
 
+  const redirectToLogin = (res: ServerResponse, origin: string, search: string) => {
+    const next = `${OAUTH_AUTHORIZE_PATH}${search}`;
+    res.writeHead(302, { location: `${origin}${ADMIN_PATH}?next=${encodeURIComponent(next)}`, "cache-control": "no-store" });
+    res.end();
+  };
+
   const signConsent = (payload: ConsentPayload): string => {
     const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
     return `${body}.${mac("consent", body)}`;
@@ -716,6 +722,10 @@ export function createOAuthHandler(deps: OAuthDeps) {
       const parsed = await parseAuthorize(fields, origin);
       if ("error" in parsed) return sendHtml(req, res, 400, errorPage(parsed.error));
       const { params } = parsed;
+      const current = currentSession(req, origin);
+      if (!current || current.id !== session.id || current.user.id !== session.user.id) {
+        return sendHtml(req, res, 401, errorPage("ログインし直してから、もう一度アプリで認証してください"));
+      }
       const back = new URL(params.redirectUri);
       const now = Date.now();
       if (decision === "allow") {
@@ -729,12 +739,12 @@ export function createOAuthHandler(deps: OAuthDeps) {
           redirectUri: params.redirectUri,
           challenge: params.challenge,
           resource: params.resource,
-          userId: session.user.id,
+          userId: current.user.id,
           expires: now + CODE_TTL_MS,
         });
         security.record({
           type: "oauth.connect",
-          user: session.user,
+          user: current.user,
           ...requestInfo(req),
           target: `oauth:${connectionId}`,
           detail: { client: params.client.name, resource: params.resource },
@@ -752,16 +762,18 @@ export function createOAuthHandler(deps: OAuthDeps) {
 
     const q = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
     // ログインを確かめる前の GET でクライアントのメタデータを取りに行くと、未ログインの誰かに外部への取得をさせられる
-    const session = currentSession(req, origin);
-    if (!session) {
-      const next = `${OAUTH_AUTHORIZE_PATH}${search}`;
-      res.writeHead(302, { location: `${origin}${ADMIN_PATH}?next=${encodeURIComponent(next)}`, "cache-control": "no-store" });
-      res.end();
+    if (!currentSession(req, origin)) {
+      redirectToLogin(res, origin, search);
       return;
     }
     const parsed = await parseAuthorize(q, origin);
     if ("error" in parsed) return sendHtml(req, res, 400, errorPage(parsed.error));
     const { params } = parsed;
+    const session = currentSession(req, origin);
+    if (!session) {
+      redirectToLogin(res, origin, search);
+      return;
+    }
     const fields = formParams(q);
     const now = Date.now();
     const consent = signConsent({
