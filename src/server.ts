@@ -136,7 +136,7 @@ export async function createServer(
   const deps = { config, state, sites, repos, runtime, history, observability, resources, deployer, backup, security, github: options.github };
   const { handleDeploy, handleReport } = createDeployHandler(deps);
   const handleMcp = createMcpHandler(deps);
-  const handleOAuth = createOAuthHandler({ config, state, security, fetch: options.oauthFetch });
+  const handleOAuth = createOAuthHandler({ config, state, sites, security, fetch: options.oauthFetch });
   const handle = createRouter({
     ...deps,
     watchSiteData: backup
