@@ -57,6 +57,42 @@ async function start(t: TestContext, env: Record<string, string> = {}) {
   return { ...app, post, initialize, rpc, callTool };
 }
 
+/** 本文の送信を開いたままにする POST。contentLength を null にすると Content-Length を付けない（chunked） */
+function openPost(base: string, token: string, options: { sessionId?: string; contentLength?: number | null }, initial: string) {
+  const url = new URL(base);
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${token}`,
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+  };
+  if (options.sessionId) headers["mcp-session-id"] = options.sessionId;
+  if (options.contentLength !== null && options.contentLength !== undefined) headers["content-length"] = String(options.contentLength);
+  const req = http.request({ hostname: url.hostname, port: Number(url.port), path: "/_mcp", method: "POST", headers });
+  const response = new Promise<{ status: number; body: string; headers: http.IncomingHttpHeaders }>((resolve, reject) => {
+    req.on("response", (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8"), headers: res.headers }));
+    });
+    req.on("error", reject);
+  });
+  response.catch(() => {});
+  const closed = new Promise<void>((resolve) => req.on("close", () => resolve()));
+  req.write(initial);
+  return {
+    response,
+    closed,
+    finish: (rest = "") => {
+      req.end(rest);
+      return response;
+    },
+    abort: () => req.destroy(),
+  };
+}
+
+const settleWithin = <T>(promise: Promise<T>, ms = 800): Promise<T | null> => Promise.race([promise, sleep(ms).then(() => null)]);
+const closedWithin = (promise: Promise<void>, ms = 800): Promise<boolean> => Promise.race([promise.then(() => true), sleep(ms).then(() => false)]);
+
 function paxTarGz(entries: Record<string, string>): Buffer {
   const blocks: Buffer[] = [];
   for (const [path, content] of Object.entries(entries)) {
@@ -575,4 +611,98 @@ test("11. MCP は長すぎる・深すぎるパスを files と tar_gz_base64 �
 
   assert.equal(app.sites.get("mcp-path-limit")!.get(), undefined);
   assert.equal(app.sites.get("mcp-path-limit-tar")!.get(), undefined);
+});
+
+test("12. 大きな本文は intake の順番待ちに入る前にトークン・セッション・サイズを確かめて断る", async (t) => {
+  const app = await start(t);
+  const { sessionId } = await app.initialize();
+  const member = await app.state.createUser("参加者", "member", []);
+  const { token: memberToken } = await app.state.createUserToken(member.id, "member", null);
+  const { sessionId: memberSession } = await app.initialize(memberToken);
+  const { token: otherToken } = await app.state.createUserToken(app.state.setupUserId, "other", null);
+  const { sessionId: otherSession } = await app.initialize(otherToken);
+
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const holding = app.deployer.intake(() => held);
+  const rejectFast = async (promise: Promise<{ status: number }>, expected: number, closed: Promise<void>) => {
+    const res = await settleWithin(promise);
+    assert.ok(res, `intake を待たずに ${expected} を返す`);
+    assert.equal(res.status, expected);
+    assert.ok(await closedWithin(closed), "断ったら接続を閉じる");
+  };
+  try {
+    const noDeployToken = openPost(app.base, memberToken, { sessionId: memberSession, contentLength: 100 * 1024 }, "{");
+    await rejectFast(noDeployToken.response, 403, noDeployToken.closed);
+    noDeployToken.abort();
+
+    const noDeployChunked = openPost(app.base, memberToken, { contentLength: null }, "{");
+    await rejectFast(noDeployChunked.response, 403, noDeployChunked.closed);
+    noDeployChunked.abort();
+
+    const noSession = openPost(app.base, app.token, { contentLength: 100 * 1024 }, "{");
+    await rejectFast(noSession.response, 400, noSession.closed);
+    noSession.abort();
+
+    const missingSession = openPost(app.base, app.token, { sessionId: "bogus-session", contentLength: 100 * 1024 }, "{");
+    await rejectFast(missingSession.response, 404, missingSession.closed);
+    missingSession.abort();
+
+    const wrongToken = openPost(app.base, app.token, { sessionId: otherSession, contentLength: 100 * 1024 }, "{");
+    await rejectFast(wrongToken.response, 404, wrongToken.closed);
+    wrongToken.abort();
+
+    const tooLarge = openPost(app.base, app.token, { sessionId, contentLength: 200 * 1024 * 1024 }, "{");
+    await rejectFast(tooLarge.response, 413, tooLarge.closed);
+    tooLarge.abort();
+
+    const realNow = Date.now;
+    Date.now = () => realNow() + 25 * 60 * 60 * 1000;
+    try {
+      const expired = openPost(app.base, app.token, { sessionId, contentLength: 100 * 1024 }, "{");
+      await rejectFast(expired.response, 404, expired.closed);
+      expired.abort();
+    } finally {
+      Date.now = realNow;
+    }
+  } finally {
+    release();
+    await holding;
+  }
+});
+
+test("12. Content-Length のない小さな initialize は chunked でも動き、大きな本文は intake の外で断る", async (t) => {
+  const app = await start(t);
+  const initBody = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "chunked", version: "1" } },
+  });
+  const initRes = await openPost(app.base, app.token, { contentLength: null }, initBody).finish();
+  assert.equal(initRes.status, 200, initRes.body);
+  assert.equal(JSON.parse(initRes.body).result.protocolVersion, "2025-06-18");
+  const chunkedSession = initRes.headers["mcp-session-id"];
+  assert.ok(chunkedSession);
+
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const holding = app.deployer.intake(() => held);
+  try {
+    const oversized = openPost(app.base, app.token, { contentLength: null }, "x".repeat(65 * 1024));
+    const res = await settleWithin(oversized.response);
+    assert.ok(res, "intake を待たずに断る");
+    assert.equal(res.status, 400);
+    assert.ok(await closedWithin(oversized.closed));
+    oversized.abort();
+  } finally {
+    release();
+    await holding;
+  }
+
+  // セッションがある chunked の大きな本文は今までどおり intake の中で処理できる
+  const bigPing = `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}${" ".repeat(100 * 1024)}`;
+  const pingRes = await openPost(app.base, app.token, { sessionId: chunkedSession as string, contentLength: null }, bigPing).finish();
+  assert.equal(pingRes.status, 200, pingRes.body);
+  assert.deepEqual(JSON.parse(pingRes.body).result, {});
 });

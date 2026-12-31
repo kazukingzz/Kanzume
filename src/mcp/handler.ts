@@ -151,9 +151,15 @@ export function createMcpHandler(deps: McpDeps) {
     }
     if (!acceptsJson(req)) return sendJson(res, 406, { error: "Accept に application/json を含めてください" });
 
-    const dispatch = async (insideIntake: boolean) => {
-      const body = await readBody(req, bodyLimit);
-      if (!body) return sendJson(res, 413, { error: `リクエストの本文が大きすぎます（ファイルは ${mib(deps.config.maxUploadBytes)} 以内）` });
+    const dispatchBody = async (body: Buffer | null, insideIntake: boolean) => {
+      if (!body) {
+        return sendJson(
+          res,
+          413,
+          { error: `リクエストの本文が大きすぎます（ファイルは ${mib(deps.config.maxUploadBytes)} 以内）` },
+          { connection: "close" },
+        );
+      }
       const current = authenticate(req);
       if (!current) return sendJson(res, 401, { error: "Token が違います" }, { "www-authenticate": 'Bearer realm="kanzume"' });
       let parsed: unknown;
@@ -259,8 +265,55 @@ export function createMcpHandler(deps: McpDeps) {
       }
     };
 
+    const dispatch = (insideIntake: boolean) => readBody(req, bodyLimit).then((body) => dispatchBody(body, insideIntake));
+
     const declared = Number(req.headers["content-length"]);
-    if (Number.isFinite(declared) && declared <= SMALL_BODY_LIMIT) return dispatch(false);
+    const hasDeclared = Number.isFinite(declared);
+    if (hasDeclared && declared <= SMALL_BODY_LIMIT) return dispatch(false);
+
+    const rejectByTokenOrSize = (): boolean => {
+      if (!(auth.access.sites === null || auth.access.sites.length > 0)) {
+        sendJson(res, 403, { error: "このトークンではデプロイできません（参加しているサイトがありません）" }, { connection: "close" });
+        return true;
+      }
+      if (hasDeclared && declared > bodyLimit) {
+        sendJson(res, 413, { error: `リクエストの本文が大きすぎます（ファイルは ${mib(deps.config.maxUploadBytes)} 以内）` }, { connection: "close" });
+        return true;
+      }
+      return false;
+    };
+
+    const rejectSession = (): boolean => {
+      const sid = headerValue(req, "mcp-session-id");
+      if (!sid) {
+        sendRpcError(res, 400, null, -32000, "Mcp-Session-Id ヘッダーが必要です（initialize の応答で返った値を使ってください）", { connection: "close" });
+        return true;
+      }
+      const session = sessions.get(sid);
+      if (!session || session.tokenHash !== tokenHash(auth.token)) {
+        sendRpcError(res, 404, null, -32001, "セッションが見つかりません。initialize からやり直してください", { connection: "close" });
+        return true;
+      }
+      if (Date.now() - session.lastSeen > SESSION_TTL_MS) {
+        sessions.delete(sid);
+        sendRpcError(res, 404, null, -32001, "セッションの期限が切れました。initialize からやり直してください", { connection: "close" });
+        return true;
+      }
+      return false;
+    };
+
+    if (rejectByTokenOrSize()) return;
+    if (!hasDeclared && !headerValue(req, "mcp-session-id")) {
+      // セッションのない長さ不明の本文は chunked の initialize かもしれないので、intake の外で 64 KiB までだけ受け取る
+      const body = await readBody(req, SMALL_BODY_LIMIT);
+      if (!body) {
+        return sendRpcError(res, 400, null, -32000, "Mcp-Session-Id ヘッダーが必要です（initialize の応答で返った値を使ってください）", {
+          connection: "close",
+        });
+      }
+      return dispatchBody(body, false);
+    }
+    if (rejectSession()) return;
     return deps.deployer.intake(() => dispatch(true));
   };
 }
