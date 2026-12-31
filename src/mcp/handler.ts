@@ -7,9 +7,10 @@ import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { User } from "../admin/state.ts";
 import { mib, UserFacingError } from "../errors.ts";
-import { configuredRootHost, readBody, requestHost, requestToken, rootOrigin, sendJson } from "../http.ts";
+import { configuredRootHost, readBody, requestHost, requestToken, sendJson } from "../http.ts";
 import { requestInfo } from "../security/audit.ts";
 import { MCP_PATH, PROTECTED_RESOURCE_METADATA_PATH } from "./constants.ts";
+import { mcpOrigin } from "./origin.ts";
 import { buildTools, invokeTool, type McpDeps } from "./tools.ts";
 
 export { MCP_PATH };
@@ -152,7 +153,7 @@ export function createMcpHandler(deps: McpDeps) {
       };
     }
     // トークンを出したときの resource と、今のこの Kanzume の MCP の URL が違うなら使わない
-    const expectedResource = `${rootOrigin(req, deps.config.origin, deps.state.domain)}${MCP_PATH}`;
+    const expectedResource = `${mcpOrigin(req, deps.config, deps.state, deps.sites)}${MCP_PATH}`;
     if (credential.connection.resource !== expectedResource) return null;
     return {
       token,
@@ -165,7 +166,7 @@ export function createMcpHandler(deps: McpDeps) {
     };
   };
 
-  const resourceMetadataUrl = (req: IncomingMessage) => `${rootOrigin(req, deps.config.origin, deps.state.domain)}${PROTECTED_RESOURCE_METADATA_PATH}`;
+  const resourceMetadataUrl = (req: IncomingMessage) => `${mcpOrigin(req, deps.config, deps.state, deps.sites)}${PROTECTED_RESOURCE_METADATA_PATH}`;
   const unauthorized = (req: IncomingMessage, res: ServerResponse) =>
     sendJson(
       res,

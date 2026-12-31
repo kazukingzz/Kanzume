@@ -15,8 +15,10 @@ import { ADMIN_PATH } from "../admin/context.ts";
 import { findSession } from "../admin/session.ts";
 import type { AdminState, User } from "../admin/state.ts";
 import type { Config } from "../config.ts";
-import { readBody, requestOrigin, rootOrigin } from "../http.ts";
+import { readBody, requestOrigin } from "../http.ts";
+import type { Sites } from "../sites.ts";
 import { requestInfo, type SecurityLog } from "../security/audit.ts";
+import { mcpOrigin } from "./origin.ts";
 import {
   AUTHORIZATION_SERVER_METADATA_PATH,
   isOAuthEndpointPath,
@@ -433,13 +435,14 @@ function consentCsp(redirectUri: string): Record<string, string> {
 export interface OAuthDeps {
   config: Config;
   state: AdminState;
+  sites: Sites;
   security: SecurityLog;
   /** テストで CIMD の取得先を差し替えるため */
   fetch?: typeof fetch;
 }
 
 export function createOAuthHandler(deps: OAuthDeps) {
-  const { config, state, security } = deps;
+  const { config, state, sites, security } = deps;
   const injectedFetch = !!deps.fetch;
   const fetchImpl = deps.fetch ?? globalThis.fetch;
   /** 認可コードは、ログインした人が許可したときだけ作る。期限切れと上限で増え続けないようにする */
@@ -447,7 +450,7 @@ export function createOAuthHandler(deps: OAuthDeps) {
   /** CIMD の取得結果。無認証で呼べるので、件数と期限に上限を置く */
   const cimdCache = new Map<string, { client: ClientInfo; expiresAt: number }>();
 
-  const originFor = (req: IncomingMessage) => rootOrigin(req, config.origin, state.domain).replace(/\/+$/, "");
+  const originFor = (req: IncomingMessage) => mcpOrigin(req, config, state, sites);
   const hostMatches = (req: IncomingMessage, origin: string): boolean => {
     try {
       return new URL(requestOrigin(req)).host.toLowerCase() === new URL(origin).host.toLowerCase();

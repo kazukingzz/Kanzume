@@ -159,6 +159,7 @@ function mcp(app: TestApp) {
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
+        "x-forwarded-host": ROOT,
         ...(sessionId ? { "mcp-session-id": sessionId } : {}),
         ...headers,
       },
@@ -555,12 +556,16 @@ test("許可できるのは管理画面にログインした Kanzume のユー�
   assert.equal(toLogin.status, 302);
   assert.equal(new URL(toLogin.headers.get("location")!).origin, ORIGIN);
 
-  // 細工した Host でも、案内するのは設定したドメインの管理画面・許可画面
-  const evil = await app.request(`/_mcp/oauth/authorize${query}`, {}, "evil.example");
-  assert.equal(evil.status, 302);
-  assert.equal(new URL(evil.headers.get("location")!).origin, ORIGIN);
-  const evilMeta = await app.request("/.well-known/oauth-protected-resource/_mcp", {}, "evil.example");
-  assert.equal(evilMeta.status, 404);
+  // 別の管理画面ホストでは、そのホストの管理画面・許可画面を案内し、サイトのホストは管理画面として扱わない
+  const other = await app.request(`/_mcp/oauth/authorize${query}`, {}, "admin.example");
+  assert.equal(other.status, 302);
+  const otherLocation = new URL(other.headers.get("location")!);
+  assert.equal(otherLocation.origin, "http://admin.example");
+  assert.equal(otherLocation.pathname, "/_admin/kanzume");
+  const otherMeta = await app.request("/.well-known/oauth-protected-resource/_mcp", {}, "admin.example");
+  assert.equal(otherMeta.status, 200);
+  assert.equal(((await otherMeta.json()) as { resource: string }).resource, "http://admin.example/_mcp");
+  assert.equal((await app.request(`/_mcp/oauth/authorize${query}`, {}, `blog.${ROOT}`)).status, 404);
 });
 
 test("許可画面は毎回確認を求め、CSRF・埋め込み・オープンリダイレクトを防ぐ", async (t) => {
@@ -795,7 +800,7 @@ test("OAuth のトークンは /_mcp でだけ使え、resource が違うと断�
 
   // 発行したときの resource と今のオリジンが違えば、既存のトークンも使えない
   await app.state.setDomain("other.test");
-  const wrongOrigin = await m.rpc(tokens.access_token, sessionId, { jsonrpc: "2.0", id: 3, method: "ping" });
+  const wrongOrigin = await m.rpc(tokens.access_token, sessionId, { jsonrpc: "2.0", id: 3, method: "ping" }, { "x-forwarded-host": "other.test" });
   assert.equal(wrongOrigin.res.status, 401);
 });
 
@@ -1003,7 +1008,7 @@ test("MCP のセッションは OAuth の接続に結びつき、アクセスト
   assert.equal((await m.rpc(app.token, sessionA, { jsonrpc: "2.0", id: 4, method: "tools/list" })).res.status, 404);
   const { sessionId: sessionB } = await m.initialize(b.tokens.access_token);
   assert.equal((await m.rpc(a.tokens.access_token, sessionB, { jsonrpc: "2.0", id: 5, method: "tools/list" })).res.status, 404);
-  const del = await fetch(`${app.base}/_mcp`, { method: "DELETE", headers: { authorization: `Bearer ${nextA.access_token}`, "mcp-session-id": sessionA } });
+  const del = await app.request("/_mcp", { method: "DELETE", headers: { authorization: `Bearer ${nextA.access_token}`, "mcp-session-id": sessionA } });
   assert.equal(del.status, 204);
 });
 
@@ -1054,10 +1059,10 @@ test("401 に resource_metadata を付け、/.well-known は /_mcp に対応す�
   });
   assert.equal((await app.deploy(blogWorker, { site: "blog" })).status, 200);
 
-  const unauth = await fetch(`${app.base}/_mcp`, { method: "POST" });
+  const unauth = await app.request("/_mcp", { method: "POST" });
   assert.equal(unauth.status, 401);
   assert.equal(unauth.headers.get("www-authenticate"), `Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/_mcp"`);
-  const invalid = await fetch(`${app.base}/_mcp`, { method: "POST", headers: { authorization: "Bearer wrong" } });
+  const invalid = await app.request("/_mcp", { method: "POST", headers: { authorization: "Bearer wrong" } });
   assert.equal(invalid.status, 401);
   assert.equal(
     invalid.headers.get("www-authenticate"),
@@ -1148,13 +1153,22 @@ test("KANZUME_ORIGIN を優先し、Host を細工しても別のオリジンを
   assert.equal(location.pathname, "/_mcp/oauth/authorize");
 });
 
-test("domain を設定したときは、Host ではなくそのドメインとプロトコルで URL を作る", async (t) => {
+test("ルートドメインの要求ではドメインとプロトコルで URL を作り、別ホストの管理画面の要求ではそのホストを使う", async (t) => {
   const app = await setup(t);
-  const at = (p: string, init: RequestInit = {}, host = "evil.example", proto = "https") =>
+  const at = (p: string, init: RequestInit = {}, host = ROOT, proto = "https") =>
     fetch(`${app.base}${p}`, { redirect: "manual", ...init, headers: { "x-forwarded-host": host, "x-forwarded-proto": proto, ...(init.headers ?? {}) } });
-  const unauth = await at("/_mcp", { method: "POST" });
-  assert.equal(unauth.status, 401);
-  assert.equal(unauth.headers.get("www-authenticate"), `Bearer resource_metadata="https://${ROOT}/.well-known/oauth-protected-resource/_mcp"`);
+  const rootUnauth = await at("/_mcp", { method: "POST" });
+  assert.equal(rootUnauth.status, 401);
+  assert.equal(rootUnauth.headers.get("www-authenticate"), `Bearer resource_metadata="https://${ROOT}/.well-known/oauth-protected-resource/_mcp"`);
+  const rootPrm = (await (await at("/.well-known/oauth-protected-resource/_mcp")).json()) as Record<string, unknown>;
+  assert.equal(rootPrm.resource, `https://${ROOT}/_mcp`);
+
+  const otherUnauth = await at("/_mcp", { method: "POST" }, "admin.example.test");
+  assert.equal(otherUnauth.status, 401);
+  assert.equal(otherUnauth.headers.get("www-authenticate"), 'Bearer resource_metadata="https://admin.example.test/.well-known/oauth-protected-resource/_mcp"');
+  const otherPrm = (await (await at("/.well-known/oauth-protected-resource/_mcp", {}, "admin.example.test")).json()) as Record<string, unknown>;
+  assert.equal(otherPrm.resource, "https://admin.example.test/_mcp");
+  assert.deepEqual(otherPrm.authorization_servers, ["https://admin.example.test/_mcp/oauth"]);
 });
 
 function selfSignedCert(t: TestContext): { key: Buffer; cert: Buffer } {
@@ -1410,4 +1424,198 @@ test("POST の許可は取得を待つ間にログアウト・ユーザー削除
       ctx.app.state.sessionUser = original;
     }
   }
+});
+
+test("管理画面を別ホストで開く構成（state.domain=example.com / admin.example.com）では、MCP の OAuth がそのホストを指し、一連の接続が通る", {
+  timeout: 30000,
+}, async (t) => {
+  const app = await startApp(t);
+  await app.state.setDomain("example.com");
+  const ADMIN_HOST = "admin.example.com";
+  const ADMIN_ORIGIN = `https://${ADMIN_HOST}`;
+  const at = (p: string, init: RequestInit = {}, host = ADMIN_HOST) =>
+    fetch(`${app.base}${p}`, {
+      redirect: "manual",
+      ...init,
+      headers: { "x-forwarded-host": host, "x-forwarded-proto": "https", ...(init.headers ?? {}) },
+    });
+  const jsonPost = (p: string, body: unknown, headers: Record<string, string> = {}) =>
+    at(p, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+  // 401 の案内先も metadata も、開いている管理画面のホストを指す
+  const unauth = await at("/_mcp", { method: "POST" });
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers.get("www-authenticate"), `Bearer resource_metadata="${ADMIN_ORIGIN}/.well-known/oauth-protected-resource/_mcp"`);
+
+  const prmRes = await at("/.well-known/oauth-protected-resource/_mcp");
+  assert.equal(prmRes.status, 200);
+  const prmText = await prmRes.text();
+  assert.equal(prmText.includes("https://example.com"), false, "ルートドメインを指さない");
+  assert.deepEqual(JSON.parse(prmText), {
+    resource: `${ADMIN_ORIGIN}/_mcp`,
+    authorization_servers: [`${ADMIN_ORIGIN}/_mcp/oauth`],
+    bearer_methods_supported: ["header"],
+    resource_name: "Kanzume MCP",
+  });
+  const asMetaRes = await at("/.well-known/oauth-authorization-server/_mcp/oauth");
+  assert.equal(asMetaRes.status, 200);
+  const asMetaText = await asMetaRes.text();
+  assert.equal(asMetaText.includes("https://example.com"), false, "ルートドメインを指さない");
+  const asMeta = JSON.parse(asMetaText) as Record<string, unknown>;
+  assert.equal(asMeta.issuer, `${ADMIN_ORIGIN}/_mcp/oauth`);
+  assert.equal(asMeta.authorization_endpoint, `${ADMIN_ORIGIN}/_mcp/oauth/authorize`);
+  assert.equal(asMeta.token_endpoint, `${ADMIN_ORIGIN}/_mcp/oauth/token`);
+  assert.equal(asMeta.registration_endpoint, `${ADMIN_ORIGIN}/_mcp/oauth/register`);
+  assert.deepEqual(asMeta.protected_resources, [`${ADMIN_ORIGIN}/_mcp`]);
+
+  // セットアップでパスキーを登録できる（rpID と検証の origin が管理画面のホスト）
+  const regOptionsRes = await jsonPost("/_admin/kanzume/api/register/options", { setupToken: "setup" }, { origin: ADMIN_ORIGIN });
+  assert.equal(regOptionsRes.status, 200, await regOptionsRes.clone().text());
+  const regOptions = (await regOptionsRes.json()) as { challenge: string; rp: { id: string } };
+  assert.equal(regOptions.rp.id, ADMIN_HOST);
+  const key = new SoftAuthenticator();
+  const regVerify = await jsonPost(
+    "/_admin/kanzume/api/register/verify",
+    { setupToken: "setup", response: key.create(regOptions, ADMIN_ORIGIN) },
+    { origin: ADMIN_ORIGIN },
+  );
+  assert.equal(regVerify.status, 200, await regVerify.clone().text());
+
+  // クライアント登録・未ログインの許可画面は管理画面のホストのログインへ
+  const reg = await jsonPost("/_mcp/oauth/register", { client_name: "Claude Code", redirect_uris: [REDIRECT] });
+  assert.equal(reg.status, 201, await reg.clone().text());
+  const { client_id } = (await reg.json()) as { client_id: string };
+  const pk = pkce();
+  const query = authorizeQuery(client_id, pk.challenge, { resource: `${ADMIN_ORIGIN}/_mcp` });
+  const toLogin = await at(`/_mcp/oauth/authorize${query}`);
+  assert.equal(toLogin.status, 302);
+  const loginLocation = new URL(toLogin.headers.get("location")!);
+  assert.equal(loginLocation.origin, ADMIN_ORIGIN);
+  assert.equal(loginLocation.pathname, "/_admin/kanzume");
+  const next = loginLocation.searchParams.get("next")!;
+  assert.equal(next, `/_mcp/oauth/authorize${query}`);
+  assert.equal(new URL(next, ADMIN_ORIGIN).origin, ADMIN_ORIGIN, "ログイン後は同じホストの許可画面へ戻れる");
+
+  // 管理画面のホストでログインし、__Host- のセッションで許可画面を開く
+  const loginOptionsRes = await jsonPost("/_admin/kanzume/api/login/options", {}, { origin: ADMIN_ORIGIN });
+  assert.equal(loginOptionsRes.status, 200);
+  const loginOptions = (await loginOptionsRes.json()) as { challenge: string; rpId: string };
+  assert.equal(loginOptions.rpId, ADMIN_HOST);
+  const loginVerify = await jsonPost("/_admin/kanzume/api/login/verify", { response: key.get(loginOptions, ADMIN_ORIGIN) }, { origin: ADMIN_ORIGIN });
+  assert.equal(loginVerify.status, 200, await loginVerify.clone().text());
+  const setCookie = loginVerify.headers.get("set-cookie")!;
+  assert.match(setCookie, /^__Host-kanzume_session=/);
+  const cookie = setCookie.split(";")[0];
+  const stateRes = await at("/_admin/kanzume/api/state", { headers: { cookie } });
+  assert.equal(((await stateRes.json()) as { authenticated: boolean }).authenticated, true);
+
+  const pageRes = await at(next, { headers: { cookie } });
+  assert.equal(pageRes.status, 200, await pageRes.clone().text());
+  const html = await pageRes.text();
+  assert.equal(html.includes("https://example.com"), false, "許可画面はルートドメインを指さない");
+  const form = hiddenFields(html);
+  assert.equal(form.get("resource"), `${ADMIN_ORIGIN}/_mcp`);
+  form.set("decision", "allow");
+  const consentRes = await at("/_mcp/oauth/authorize", {
+    method: "POST",
+    headers: { cookie, origin: ADMIN_ORIGIN, "content-type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
+  });
+  assert.equal(consentRes.status, 302, await consentRes.clone().text());
+  const back = new URL(consentRes.headers.get("location")!);
+  assert.equal(`${back.origin}${back.pathname}`, REDIRECT);
+  assert.equal(back.searchParams.get("state"), "st-1");
+  assert.equal(back.searchParams.get("iss"), `${ADMIN_ORIGIN}/_mcp/oauth`);
+
+  // トークン取得と /_mcp の initialize・tools/list
+  const tokenRes = await at("/_mcp/oauth/token", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code: back.searchParams.get("code")!,
+      code_verifier: pk.verifier,
+      client_id,
+      redirect_uri: REDIRECT,
+      resource: `${ADMIN_ORIGIN}/_mcp`,
+    }).toString(),
+  });
+  assert.equal(tokenRes.status, 200, await tokenRes.clone().text());
+  const tokens = (await tokenRes.json()) as Tokens;
+
+  const mcpPost = (token: string, body: unknown, sessionId?: string, host = ADMIN_HOST) =>
+    at(
+      "/_mcp",
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          ...(sessionId ? { "mcp-session-id": sessionId } : {}),
+        },
+        body: JSON.stringify(body),
+      },
+      host,
+    );
+  const initRes = await mcpPost(tokens.access_token, {
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+  });
+  assert.equal(initRes.status, 200, await initRes.clone().text());
+  const sessionId = initRes.headers.get("mcp-session-id")!;
+  assert.ok(sessionId);
+  const init = (await initRes.json()) as RpcPayload;
+  assert.equal(init.result.serverInfo.name, "kanzume");
+  const initNote = await mcpPost(tokens.access_token, { jsonrpc: "2.0", method: "notifications/initialized" }, sessionId);
+  assert.equal(initNote.status, 202);
+  const listRes = await mcpPost(tokens.access_token, { jsonrpc: "2.0", id: 2, method: "tools/list" }, sessionId);
+  assert.equal(listRes.status, 200, await listRes.clone().text());
+  const listed = (await listRes.json()) as RpcPayload;
+  assert.ok(listed.result.tools.some((tool: { name: string }) => tool.name === "list_sites"));
+
+  // ツールが返すサイトの URL はルートドメインのまま
+  await app.sites.ensure("blog");
+  const callRes = await mcpPost(tokens.access_token, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "list_sites", arguments: {} } }, sessionId);
+  assert.equal(callRes.status, 200, await callRes.clone().text());
+  const call = (await callRes.json()) as RpcPayload;
+  const sites = JSON.parse(call.result.content[0].text).sites as { name: string; url: string; subdomainUrl: string }[];
+  assert.equal(sites[0].url, "https://blog.example.com/");
+  assert.equal(sites[0].subdomainUrl, "https://blog.example.com/");
+
+  // 別のホストの /_mcp では、発行したトークンは使えない
+  for (const host of ["example.com", "other-admin.example.com"]) {
+    const res = await mcpPost(
+      tokens.access_token,
+      { jsonrpc: "2.0", id: 4, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+      undefined,
+      host,
+    );
+    assert.equal(res.status, 401, host);
+    assert.equal(
+      res.headers.get("www-authenticate"),
+      `Bearer error="invalid_token", resource_metadata="https://${host}/.well-known/oauth-protected-resource/_mcp"`,
+    );
+  }
+
+  // ルートドメイン・サイトのホストの扱いは従来どおり
+  const rootPrm = (await (await at("/.well-known/oauth-protected-resource/_mcp", {}, "example.com")).json()) as Record<string, unknown>;
+  assert.equal(rootPrm.resource, "https://example.com/_mcp");
+  const blogWorker = tarGz(t, {
+    "wrangler.jsonc": JSON.stringify({ name: "blog", main: "index.js" }),
+    ...toCjs(t, {
+      "worker/index.js": `export default { fetch(req) { return new Response("blog:" + new URL(req.url).pathname + ":" + (req.headers.get("authorization") ?? "none")); } };`,
+    }),
+  });
+  assert.equal((await app.deploy(blogWorker, { site: "blog" })).status, 200);
+  assert.equal(
+    await (await at("/.well-known/oauth-protected-resource/_mcp", {}, "blog.example.com")).text(),
+    "blog:/.well-known/oauth-protected-resource/_mcp:none",
+  );
+  const blogMcp = await at("/_mcp", { method: "POST" }, "blog.example.com");
+  assert.equal(blogMcp.status, 401);
+  assert.equal(blogMcp.headers.get("www-authenticate"), 'Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource/_mcp"');
+  assert.equal((await at("/_mcp/oauth/token", { method: "POST" }, "blog.example.com")).status, 404);
 });
