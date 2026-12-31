@@ -204,7 +204,7 @@ test("create_and_deploy_site で Worker サイトを一発で作成・デプロ�
   });
   assert.equal(broken.isError, true);
   assert.equal(app.sites.has("mcp-broken"), false, "失敗したら作ったサイトを残さない");
-  assert.equal(app.history.list("mcp-broken").at(0)?.status, "failed");
+  assert.equal(app.history.list("mcp-broken").length, 0, "作ったサイトの履歴も片付ける");
 });
 
 test("tar_gz_base64 と content_base64 でデプロイでき、パストラバーサルと不正な入力は弾く", async (t) => {

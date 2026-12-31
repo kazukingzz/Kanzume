@@ -130,6 +130,7 @@ export class Sites {
   #stores = new Map<string, Store>();
   #settings = new Map<string, SiteSettings>();
   #queue = new SerialQueue();
+  #creation = new SerialQueue();
   #root: string | null = null;
   /** 管理者以外がデプロイしたことのあるサイト */
   #memberDeployed = new Set<string>();
@@ -215,20 +216,28 @@ export class Sites {
   }
 
   async ensure(name: string): Promise<Store> {
+    return (await this.#creation.run(name, () => this.#ensureNew(name, true)))!;
+  }
+
+  /** 既存のサイトも返す ensure では、片付けのときに他人が作ったサイトを消してしまうため、作ったかどうかを分けて返す */
+  create(name: string): Promise<Store | null> {
+    return this.#creation.run(name, () => this.#ensureNew(name, false));
+  }
+
+  async #ensureNew(name: string, reuseExisting: boolean): Promise<Store | null> {
     if (!PROJECT_NAME.test(name)) throw new Error(`サイト名が不正です: ${name}`);
     let store = this.#stores.get(name);
-    if (!store) {
-      if (this.isReserved(name)) throw new SettingsError(`${name} は管理画面で使っている名前なので、サイト名にできません`);
-      // 新しいサイトのサブドメインは ID と同じ。ほかのサイトがそのサブドメインを使っていたら作らない
-      const owner = this.resolve(name);
-      if (owner && owner !== name) throw new SettingsError(`サブドメイン ${name} はサイト ${owner} が使っています。別の名前にしてください`);
-      store = new Store(path.join(this.dir, name));
-      await store.init();
-      // 作った時点で所有者とモードを決める（このあと本体が作る KV / R2・リリースも、Worker の子プロセスから使えるように）
-      this.onCreate?.(name, store.siteDir);
-      this.#stores.set(name, store);
-      this.#settings.set(name, readSiteSettings(store.siteDir));
-    }
+    if (store) return reuseExisting ? store : null;
+    if (this.isReserved(name)) throw new SettingsError(`${name} は管理画面で使っている名前なので、サイト名にできません`);
+    // 新しいサイトのサブドメインは ID と同じ。ほかのサイトがそのサブドメインを使っていたら作らない
+    const owner = this.resolve(name);
+    if (owner && owner !== name) throw new SettingsError(`サブドメイン ${name} はサイト ${owner} が使っています。別の名前にしてください`);
+    store = new Store(path.join(this.dir, name));
+    await store.init();
+    // 作った時点で所有者とモードを決める（このあと本体が作る KV / R2・リリースも、Worker の子プロセスから使えるように）
+    this.onCreate?.(name, store.siteDir);
+    this.#stores.set(name, store);
+    this.#settings.set(name, readSiteSettings(store.siteDir));
     return store;
   }
 

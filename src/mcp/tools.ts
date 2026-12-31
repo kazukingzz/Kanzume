@@ -5,14 +5,17 @@ import type { Config } from "../config.ts";
 import type { Deployer } from "../deploy/deployer.ts";
 import { tokenGuard } from "../deploy/guard.ts";
 import type { DeployHistory } from "../deploy/history.ts";
+import { removeSiteData } from "../deploy/site-cleanup.ts";
 import { deploySiteFiles, prepareSiteFiles, SKIP_UPLOAD_PATH, stripCommonTopFolder } from "../deploy/site-files.ts";
 import { extractTarGz, MAX_FILES, safePath } from "../deploy/tar.ts";
 import { mib, tooLarge, UserFacingError } from "../errors.ts";
 import type { Repos } from "../git/repos.ts";
 import { rootOrigin } from "../http.ts";
+import type { Observability } from "../observability/events.ts";
+import type { Runtime } from "../runtime/runtime.ts";
 import { requestInfo, type SecurityLog } from "../security/audit.ts";
 import { normalizeSiteName, type Sites } from "../sites.ts";
-import { PROJECT_NAME, type UploadedFile } from "../store.ts";
+import { PROJECT_NAME, type Store, type UploadedFile } from "../store.ts";
 
 export interface McpDeps {
   config: Config;
@@ -21,6 +24,8 @@ export interface McpDeps {
   repos: Repos;
   deployer: Deployer;
   history: DeployHistory;
+  runtime: Runtime;
+  observability: Observability;
   security: SecurityLog;
 }
 
@@ -212,7 +217,7 @@ async function createSite(deps: McpDeps, req: IncomingMessage, access: { sites: 
   const name = validateSiteName(args.name);
   if (deps.sites.has(name)) return { ok: false, error: `サイト ${name} は既にあります` };
   try {
-    await deps.sites.ensure(name);
+    if (!(await deps.sites.create(name))) return { ok: false, error: `サイト ${name} は既にあります` };
   } catch (err) {
     if (err instanceof UserFacingError) return { ok: false, error: err.message };
     throw err;
@@ -311,19 +316,28 @@ async function createAndDeploySite(
     if (err instanceof UserFacingError) return { ok: false, error: err.message };
     throw err;
   }
-  if (deps.sites.has(name)) return { ok: false, error: `サイト ${name} は既にあります。既存のサイトへは deploy_site を使ってください` };
-  let created = false;
+  const alreadyExists = `サイト ${name} は既にあります。既存のサイトへは deploy_site を使ってください`;
+  if (deps.sites.has(name)) return { ok: false, error: alreadyExists };
+  let createdStore: Store | null = null;
   const rollback = async () => {
-    if (!created) return;
-    created = false;
-    await deps.sites.remove(name).catch((err) => console.error(`[mcp] 作成したサイト ${name} を片付けられませんでした:`, err));
+    const store = createdStore;
+    if (!store) return;
+    createdStore = null;
+    await deps.deployer
+      .exclusive(name, async () => {
+        if (deps.sites.get(name) !== store) return;
+        if (store.get()) return;
+        await removeSiteData(deps, name, store);
+      })
+      .catch((err) => console.error(`[mcp] 作成したサイト ${name} を片付けられませんでした:`, err));
   };
   try {
     return await deps.deployer.intake(async () => {
       const files = decodeInputFiles(args, deps.config.maxUploadBytes);
-      if (deps.sites.has(name)) return { ok: false, error: `サイト ${name} は既にあります。既存のサイトへは deploy_site を使ってください` };
-      await deps.sites.ensure(name);
-      created = true;
+      if (deps.sites.has(name)) return { ok: false, error: alreadyExists };
+      const store = await deps.sites.create(name);
+      if (!store) return { ok: false, error: alreadyExists };
+      createdStore = store;
       const guard = tokenGuard(deps.state, deps.sites, token, name);
       const prepared = prepareSiteFiles(name, files);
       const message = `MCP から作成してデプロイ（${prepared.count} ファイル${prepared.hasConfig ? "" : "・静的サイト"}）`;
@@ -343,14 +357,21 @@ async function createAndDeploySite(
         await rollback();
         return { ok: false, error: outcome.error };
       }
+      createdStore = null;
       recordDeploy(deps, req, user, name, outcome.release, prepared.count);
+      let url = "";
+      try {
+        url = siteUrl(deps, req, name).url;
+      } catch (err) {
+        console.error(`[mcp] サイト ${name} の URL を作れませんでした:`, err);
+      }
       return {
         ok: true,
         data: {
           site: name,
           created: true,
           release: outcome.release,
-          url: siteUrl(deps, req, name).url,
+          url,
           static: outcome.staticSite,
           commit: outcome.commit,
           repoWarning: outcome.repoWarning,

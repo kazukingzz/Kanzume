@@ -169,6 +169,100 @@ test("3. MCP の tar.gz と files は全ファイル共通の先頭フォルダ�
   );
 });
 
+test("6a. 公開に成功したあとに URL を作れなくても、公開済みサイトを消さず成功として返す", async (t) => {
+  const app = await start(t);
+  const { sessionId } = await app.initialize();
+  const originalUrls = app.sites.urls.bind(app.sites);
+  app.sites.urls = () => {
+    throw new Error("URL を作れません");
+  };
+  let result: Awaited<ReturnType<typeof app.callTool>>;
+  try {
+    result = await app.callTool(app.token, sessionId, "create_and_deploy_site", {
+      name: "mcp-keep",
+      files: [{ path: "index.html", content: "<h1>published</h1>" }],
+    });
+  } finally {
+    app.sites.urls = originalUrls;
+  }
+  assert.equal(result.isError, false, result.isError ? result.error : "");
+  assert.equal(app.sites.has("mcp-keep"), true);
+  assert.equal(await (await app.site("mcp-keep.localhost")).text(), "<h1>published</h1>");
+});
+
+test("6b. 別の経路で作られた同名サイトは、失敗しても片付けない", async (t) => {
+  const app = await start(t);
+  const { sessionId } = await app.initialize();
+  const origEnsure = app.sites.ensure.bind(app.sites);
+  let injected = false;
+  const sitesAny = app.sites as any;
+  if (typeof sitesAny.create === "function") {
+    const origCreate = sitesAny.create.bind(app.sites);
+    sitesAny.create = async (name: string) => {
+      if (name === "race-site" && !injected) {
+        injected = true;
+        await origEnsure(name);
+        return null;
+      }
+      return origCreate(name);
+    };
+  } else {
+    app.sites.ensure = async (name: string) => {
+      if (name === "race-site" && !injected) {
+        injected = true;
+        await origEnsure(name);
+      }
+      return origEnsure(name);
+    };
+  }
+  const result = await app.callTool(app.token, sessionId, "create_and_deploy_site", {
+    name: "race-site",
+    files: [{ path: "wrangler.jsonc", content: "{not valid json" }],
+  });
+  assert.equal(result.isError, true);
+  assert.equal(injected, true);
+  assert.equal(app.sites.has("race-site"), true, "別の経路で作られたサイトを消さない");
+});
+
+test("6b. 自分が作ったサイトでも、リリースがあるときは片付けない", async (t) => {
+  const app = await start(t);
+  const { sessionId } = await app.initialize();
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const exclusive = app.deployer.exclusive("release-race", () => held);
+  const pending = app.callTool(app.token, sessionId, "create_and_deploy_site", {
+    name: "release-race",
+    files: [{ path: "wrangler.jsonc", content: "{not valid json" }],
+  });
+  await sleep(200);
+  const store = app.sites.get("release-race")!;
+  const published = await store.createRelease(manifest({ name: "release-race" }), [{ path: "index.cjs", data: Buffer.from("") }]);
+  await store.activate(published);
+  release();
+  await exclusive;
+  const result = await pending;
+  assert.equal(result.isError, true);
+  assert.equal(app.sites.has("release-race"), true, "リリースがあるサイトは消さない");
+  assert.equal(app.sites.get("release-race")!.get()?.id, published.id);
+});
+
+test("6c. create_and_deploy_site が失敗したら、アクセス権・リポジトリ・履歴も片付ける", async (t) => {
+  const app = await start(t);
+  const { sessionId } = await app.initialize();
+  const member = await app.state.createUser("参加者", "member", ["cleanup-site"]);
+  await app.state.createInvite("cleanup-site", app.state.setupUserId);
+  const result = await app.callTool(app.token, sessionId, "create_and_deploy_site", {
+    name: "cleanup-site",
+    files: [{ path: "wrangler.jsonc", content: "{not valid json" }],
+  });
+  assert.equal(result.isError, true);
+  assert.equal(app.sites.has("cleanup-site"), false);
+  assert.equal(await app.repos.exists("cleanup-site"), false);
+  assert.deepEqual(app.history.list("cleanup-site"), []);
+  assert.equal(app.state.user(member.id)!.sites.includes("cleanup-site"), false);
+  assert.deepEqual(app.state.invites("cleanup-site"), []);
+});
+
 test("7. deploy_site は順番待ちの間に公開されたリリースを confirm なしで上書きしない", async (t) => {
   const app = await start(t);
   const { sessionId } = await app.initialize();
